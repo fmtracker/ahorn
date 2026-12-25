@@ -96,6 +96,7 @@ per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is
 - `/top artists|albums|tracks [period] [user]` paged, with a period menu.
 - `/login` links an account through femme's OAuth device flow (scope `read:private`).
 - `/logout` revokes the token and unlinks.
+- `/update` re-reads all your plays now, such as after syncing or importing history.
 
 `name` autocompletes from what you and others have played; empty means what you're playing.
 Buttons open private views; page buttons only work for whoever ran the command. Private femme
@@ -106,7 +107,9 @@ profiles never show up in anyone else's lists.
 femme has no "plays of user X for artist Y", so ahorn indexes every linked user: a full rebuild
 from their exact all-time top lists (2000 artists, 2000 albums, 3000 tracks) once a day, new
 plays from their history every 15 minutes, and your own counts before any command that shows
-them. "In this server" means members ahorn has seen use a command there (it runs without the
+them. History only shows plays newer than the last one counted, so each update also compares
+femme's play total with the index's: plays synced or imported with past dates, or deleted ones,
+trigger a full rebuild right away. `/update` rebuilds on demand. "In this server" means members ahorn has seen use a command there (it runs without the
 privileged members intent); members unseen for a week are checked with Discord and forgotten
 once they've left.
 

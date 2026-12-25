@@ -34,13 +34,15 @@ SELECT * FROM links WHERE indexed_at > 0 AND updated_at < sqlc.arg(before) ORDER
 
 -- name: SetIndexed :execrows
 UPDATE links SET indexed_at = sqlc.arg(indexed_at), updated_at = sqlc.arg(indexed_at),
-    cursor_at = sqlc.arg(cursor_at), cursor_id = sqlc.arg(cursor_id), is_private = sqlc.arg(is_private)
+    cursor_at = sqlc.arg(cursor_at), cursor_id = sqlc.arg(cursor_id), is_private = sqlc.arg(is_private),
+    play_total = sqlc.arg(play_total)
 WHERE discord_user_id = sqlc.arg(discord_user_id) AND access_token = sqlc.arg(access_token);
 
 -- name: AdvanceCursor :execrows
 -- Compare and swap, so two processes updating one user cannot both count the same plays, and an
 -- update for a link that was replaced meanwhile counts nothing.
-UPDATE links SET cursor_at = sqlc.arg(new_at), cursor_id = sqlc.arg(new_id), updated_at = sqlc.arg(updated_at)
+UPDATE links SET cursor_at = sqlc.arg(new_at), cursor_id = sqlc.arg(new_id), updated_at = sqlc.arg(updated_at),
+    play_total = play_total + sqlc.arg(added)
 WHERE discord_user_id = sqlc.arg(discord_user_id) AND access_token = sqlc.arg(access_token)
   AND cursor_at = sqlc.arg(old_at) AND cursor_id = sqlc.arg(old_id);
 
@@ -168,3 +170,7 @@ ON CONFLICT (guild_id, discord_user_id) DO UPDATE SET display_name = excluded.di
 
 -- name: DeleteGuildUser :exec
 DELETE FROM guild_users WHERE guild_id = $1 AND discord_user_id = $2;
+
+-- name: CountIndexed :many
+-- How many artists, albums and tracks a user's index holds.
+SELECT kind, count(*) AS items FROM plays WHERE discord_user_id = $1 GROUP BY kind ORDER BY kind;

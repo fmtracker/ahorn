@@ -191,6 +191,12 @@ func Commands() []discord.ApplicationCommandCreate {
 			IntegrationTypes: installable,
 			Contexts:         everywhere,
 		},
+		discord.SlashCommandCreate{
+			Name:             "update",
+			Description:      "Re-read all your plays now, such as after syncing or importing history",
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
 	}
 }
 
@@ -211,6 +217,7 @@ func (b *Bot) Register(r *handler.Mux) {
 	r.SlashCommand("/track", b.onOverview(kindTrack))
 	r.SlashCommand("/profile", b.onProfile)
 	r.SlashCommand("/top", b.onTop)
+	r.SlashCommand("/update", b.onUpdate)
 	for _, path := range []string{"/whoknows", "/globalwhoknows", "/artist", "/album", "/track"} {
 		r.Autocomplete(path, b.onAutocomplete)
 	}

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -157,7 +158,11 @@ func (b *Bot) fullIndex(ctx context.Context, l store.Link) error {
 	case err != nil:
 		return err
 	}
-	// The newest play before reading the lists; later plays are counted by updates.
+	// The total and the newest play before reading the lists; later plays are counted by updates.
+	profile, err := api.Profile(ctx, me.Username)
+	if err != nil {
+		return err
+	}
 	newest, err := api.History(ctx, me.Username, fmtracker.HistoryOptions{Limit: 1})
 	if err != nil {
 		return err
@@ -202,7 +207,7 @@ func (b *Bot) fullIndex(ctx context.Context, l store.Link) error {
 		// Every index writer locks in the same order: the link row, then items, then plays. The
 		// link row also serializes rebuilds of one user across processes.
 		n, err := q.SetIndexed(ctx, store.SetIndexedParams{
-			IndexedAt: now, CursorAt: cursorAt, CursorID: cursorID, IsPrivate: me.IsPrivate,
+			IndexedAt: now, CursorAt: cursorAt, CursorID: cursorID, IsPrivate: me.IsPrivate, PlayTotal: int64(profile.Plays),
 			DiscordUserID: l.DiscordUserID, AccessToken: l.AccessToken,
 		})
 		if err != nil {
@@ -235,13 +240,20 @@ func (b *Bot) updateIndex(ctx context.Context, l store.Link) error {
 		return errBusy
 	}
 	api := b.API.WithToken(l.AccessToken)
+	// femme's total first: plays arriving after it can only make the new ones more, not fewer.
+	profile, err := api.Profile(ctx, l.FmUsername)
+	if err != nil {
+		release()
+		return err
+	}
 	fresh, reached, err := newPlays(ctx, api, l)
 	if err != nil {
 		release()
 		return err
 	}
-	if !reached {
+	if reason := stale(l, int64(profile.Plays), reached, len(fresh)); reason != "" {
 		release()
+		b.Log.Info("rebuilding index", "user", l.DiscordUserID, "why", reason)
 		return b.fullIndex(ctx, l)
 	}
 	defer release()
@@ -252,7 +264,7 @@ func (b *Bot) updateIndex(ctx context.Context, l store.Link) error {
 	names, adds := tally(fresh)
 	return b.Store.Tx(ctx, func(q *store.Queries) error {
 		moved, err := q.AdvanceCursor(ctx, store.AdvanceCursorParams{
-			NewAt: fresh[0].ListenedAt.Unix(), NewID: fresh[0].ID, UpdatedAt: now,
+			NewAt: fresh[0].ListenedAt.Unix(), NewID: fresh[0].ID, UpdatedAt: now, Added: int64(len(fresh)),
 			DiscordUserID: l.DiscordUserID, AccessToken: l.AccessToken, OldAt: l.CursorAt, OldID: l.CursorID,
 		})
 		if err != nil || moved == 0 {
@@ -363,4 +375,19 @@ func article(k kind) string {
 		return "a track"
 	}
 	return "an " + k.String()
+}
+
+// stale says why updating from history is not enough, or "" when it is. Updates only see plays
+// newer than the cursor; femme's total also counts plays synced or imported with past dates, and
+// drops deleted ones.
+func stale(l store.Link, femmeTotal int64, reached bool, fresh int) string {
+	switch {
+	case !reached:
+		return "too far behind"
+	case femmeTotal > l.PlayTotal+int64(fresh):
+		return fmt.Sprintf("femme has %d plays the index cannot see, such as synced or imported ones", femmeTotal-l.PlayTotal-int64(fresh))
+	case femmeTotal < l.PlayTotal:
+		return fmt.Sprintf("%d plays were deleted", l.PlayTotal-femmeTotal)
+	}
+	return ""
 }

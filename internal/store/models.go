@@ -31,6 +31,7 @@ type Link struct {
 	UpdatedAt     int64
 	CursorAt      int64
 	CursorID      int64
+	PlayTotal     int64
 }
 
 type Play struct {

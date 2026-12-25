@@ -32,6 +32,7 @@ type fakeUser struct {
 	private bool
 	history []fmtracker.Scrobble // newest first
 	top     map[string][]fmtracker.TopItem
+	total   int // what femme reports as the user's plays
 }
 
 func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -53,6 +54,8 @@ func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		write(fmtracker.User{Username: u.name, IsPrivate: u.private})
+	case len(parts) == 3 && parts[1] == "users":
+		write(fmtracker.Profile{Username: u.name, Totals: fmtracker.Totals{Plays: u.total}})
 	case len(parts) == 4 && parts[3] == "scrobbles":
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		start := 0
@@ -119,6 +122,7 @@ func TestIndexRebuildAndIncrementalUpdate(t *testing.T) {
 	ctx := context.Background()
 	alice := &fakeUser{
 		name:    "alice",
+		total:   43,
 		history: []fmtracker.Scrobble{scrobble(2, 200, architects, seeingRed, &theSky)},
 		top: map[string][]fmtracker.TopItem{
 			"artists": {{ID: 7, Name: "Architects", Totals: fmtracker.Totals{Plays: 40}}, {ID: 8, Name: "Gojira", Totals: fmtracker.Totals{Plays: 3}}},
@@ -148,6 +152,7 @@ func TestIndexRebuildAndIncrementalUpdate(t *testing.T) {
 
 	// Two new plays arrive; the play at the cursor and older ones are not counted again.
 	fake.mu.Lock()
+	alice.total += 2
 	alice.history = append([]fmtracker.Scrobble{
 		scrobble(4, 400, gojira, fmtracker.Titled{ID: 10, Title: "Stranded"}, nil),
 		scrobble(3, 300, architects, seeingRed, &theSky),
@@ -558,5 +563,83 @@ func TestArticles(t *testing.T) {
 		if got := article(k); got != want {
 			t.Errorf("article(%s) = %q", k, got)
 		}
+	}
+}
+
+func TestSyncedOrDeletedPlaysTriggerARebuild(t *testing.T) {
+	ctx := context.Background()
+	u := &fakeUser{
+		name: "alice", total: 10,
+		history: []fmtracker.Scrobble{scrobble(5, 500, architects, seeingRed, nil)},
+		top:     map[string][]fmtracker.TopItem{"artists": {{ID: 7, Name: "Architects", Totals: fmtracker.Totals{Plays: 10}}}},
+	}
+	fake := &fakeCatalog{users: map[string]*fakeUser{"tok-a": u}, revoked: map[string]bool{}}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	b := newTestBot(t, ctx, srv.URL)
+	l := link(t, b, "1", "alice", "tok-a")
+	if err := b.fullIndex(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	l, _ = b.Store.GetLink(ctx, "1")
+	if l.PlayTotal != 10 {
+		t.Fatalf("play total after rebuild = %d", l.PlayTotal)
+	}
+
+	// A sync adds 1,000 plays dated before the cursor: history updates cannot see them.
+	fake.mu.Lock()
+	u.total = 1010
+	u.history = append(u.history, scrobble(6, 100, gojira, fmtracker.Titled{ID: 10, Title: "Stranded"}, nil))
+	u.top["artists"] = append(u.top["artists"], fmtracker.TopItem{ID: 8, Name: "Gojira", Totals: fmtracker.Totals{Plays: 1000}})
+	fake.mu.Unlock()
+	if err := b.updateIndex(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if got := plays(t, b, "1", kindArtist, 8); got != 1000 {
+		t.Fatalf("synced plays = %d, want the rebuild's 1000", got)
+	}
+	l, _ = b.Store.GetLink(ctx, "1")
+	if l.PlayTotal != 1010 {
+		t.Fatalf("play total after the sync = %d", l.PlayTotal)
+	}
+
+	// Deleting plays shrinks femme's total, which also rebuilds.
+	fake.mu.Lock()
+	u.total = 10
+	u.top["artists"] = u.top["artists"][:1]
+	fake.mu.Unlock()
+	if err := b.updateIndex(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if got := plays(t, b, "1", kindArtist, 8); got != 0 {
+		t.Fatalf("deleted plays still indexed: %d", got)
+	}
+}
+
+func TestStale(t *testing.T) {
+	l := store.Link{PlayTotal: 100}
+	for _, c := range []struct {
+		total   int64
+		reached bool
+		fresh   int
+		rebuild bool
+	}{
+		{100, true, 0, false}, // nothing new
+		{105, true, 5, false}, // five new plays, all seen
+		{104, true, 5, false}, // a play arrived after femme's total was read
+		{150, true, 5, true},  // 45 plays from the past
+		{90, true, 0, true},   // deleted plays
+		{100, false, 0, true}, // too far behind
+	} {
+		if got := stale(l, c.total, c.reached, c.fresh) != ""; got != c.rebuild {
+			t.Errorf("stale(total %d, reached %v, fresh %d) = %v, want %v", c.total, c.reached, c.fresh, got, c.rebuild)
+		}
+	}
+}
+
+func TestUpdatedCard(t *testing.T) {
+	body := rendered(t, renderUpdated([]store.CountIndexedRow{{Kind: 0, Items: 1483}, {Kind: 1, Items: 2000}, {Kind: 2, Items: 3000}}, 3200*time.Millisecond).create(true))
+	if !strings.Contains(body, "**1,483** artists, **2,000** albums and **3,000** tracks") || !strings.Contains(body, "3.2s") {
+		t.Fatalf("updated card = %s", body)
 	}
 }

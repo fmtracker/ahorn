@@ -35,15 +35,17 @@ func (q *Queries) AddPlays(ctx context.Context, arg AddPlaysParams) error {
 }
 
 const advanceCursor = `-- name: AdvanceCursor :execrows
-UPDATE links SET cursor_at = $1, cursor_id = $2, updated_at = $3
-WHERE discord_user_id = $4 AND access_token = $5
-  AND cursor_at = $6 AND cursor_id = $7
+UPDATE links SET cursor_at = $1, cursor_id = $2, updated_at = $3,
+    play_total = play_total + $4
+WHERE discord_user_id = $5 AND access_token = $6
+  AND cursor_at = $7 AND cursor_id = $8
 `
 
 type AdvanceCursorParams struct {
 	NewAt         int64
 	NewID         int64
 	UpdatedAt     int64
+	Added         int64
 	DiscordUserID string
 	AccessToken   string
 	OldAt         int64
@@ -57,6 +59,7 @@ func (q *Queries) AdvanceCursor(ctx context.Context, arg AdvanceCursorParams) (i
 		arg.NewAt,
 		arg.NewID,
 		arg.UpdatedAt,
+		arg.Added,
 		arg.DiscordUserID,
 		arg.AccessToken,
 		arg.OldAt,
@@ -102,6 +105,36 @@ func (q *Queries) CountAbove(ctx context.Context, arg CountAboveParams) (int64, 
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const countIndexed = `-- name: CountIndexed :many
+SELECT kind, count(*) AS items FROM plays WHERE discord_user_id = $1 GROUP BY kind ORDER BY kind
+`
+
+type CountIndexedRow struct {
+	Kind  int16
+	Items int64
+}
+
+// How many artists, albums and tracks a user's index holds.
+func (q *Queries) CountIndexed(ctx context.Context, discordUserID string) ([]CountIndexedRow, error) {
+	rows, err := q.db.Query(ctx, countIndexed, discordUserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CountIndexedRow
+	for rows.Next() {
+		var i CountIndexedRow
+		if err := rows.Scan(&i.Kind, &i.Items); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const deleteGuildUser = `-- name: DeleteGuildUser :exec
@@ -211,7 +244,7 @@ func (q *Queries) GetItem(ctx context.Context, arg GetItemParams) (Item, error) 
 }
 
 const getLink = `-- name: GetLink :one
-SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id FROM links WHERE discord_user_id = $1
+SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total FROM links WHERE discord_user_id = $1
 `
 
 func (q *Queries) GetLink(ctx context.Context, discordUserID string) (Link, error) {
@@ -228,13 +261,14 @@ func (q *Queries) GetLink(ctx context.Context, discordUserID string) (Link, erro
 		&i.UpdatedAt,
 		&i.CursorAt,
 		&i.CursorID,
+		&i.PlayTotal,
 	)
 	return i, err
 }
 
 const linksDueFull = `-- name: LinksDueFull :many
 
-SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id FROM links WHERE indexed_at < $1 ORDER BY indexed_at LIMIT $2
+SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total FROM links WHERE indexed_at < $1 ORDER BY indexed_at LIMIT $2
 `
 
 type LinksDueFullParams struct {
@@ -264,6 +298,7 @@ func (q *Queries) LinksDueFull(ctx context.Context, arg LinksDueFullParams) ([]L
 			&i.UpdatedAt,
 			&i.CursorAt,
 			&i.CursorID,
+			&i.PlayTotal,
 		); err != nil {
 			return nil, err
 		}
@@ -276,7 +311,7 @@ func (q *Queries) LinksDueFull(ctx context.Context, arg LinksDueFullParams) ([]L
 }
 
 const linksDueUpdate = `-- name: LinksDueUpdate :many
-SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id FROM links WHERE indexed_at > 0 AND updated_at < $1 ORDER BY updated_at LIMIT $2
+SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total FROM links WHERE indexed_at > 0 AND updated_at < $1 ORDER BY updated_at LIMIT $2
 `
 
 type LinksDueUpdateParams struct {
@@ -304,6 +339,7 @@ func (q *Queries) LinksDueUpdate(ctx context.Context, arg LinksDueUpdateParams) 
 			&i.UpdatedAt,
 			&i.CursorAt,
 			&i.CursorID,
+			&i.PlayTotal,
 		); err != nil {
 			return nil, err
 		}
@@ -471,8 +507,9 @@ func (q *Queries) SeeGuildUser(ctx context.Context, arg SeeGuildUserParams) erro
 
 const setIndexed = `-- name: SetIndexed :execrows
 UPDATE links SET indexed_at = $1, updated_at = $1,
-    cursor_at = $2, cursor_id = $3, is_private = $4
-WHERE discord_user_id = $5 AND access_token = $6
+    cursor_at = $2, cursor_id = $3, is_private = $4,
+    play_total = $5
+WHERE discord_user_id = $6 AND access_token = $7
 `
 
 type SetIndexedParams struct {
@@ -480,6 +517,7 @@ type SetIndexedParams struct {
 	CursorAt      int64
 	CursorID      int64
 	IsPrivate     bool
+	PlayTotal     int64
 	DiscordUserID string
 	AccessToken   string
 }
@@ -490,6 +528,7 @@ func (q *Queries) SetIndexed(ctx context.Context, arg SetIndexedParams) (int64, 
 		arg.CursorAt,
 		arg.CursorID,
 		arg.IsPrivate,
+		arg.PlayTotal,
 		arg.DiscordUserID,
 		arg.AccessToken,
 	)
