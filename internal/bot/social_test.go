@@ -552,3 +552,11 @@ func TestUpdateForAReplacedLinkCountsNothing(t *testing.T) {
 		t.Fatalf("the old account's plays landed on the new link: %d", got)
 	}
 }
+
+func TestArticles(t *testing.T) {
+	for k, want := range map[kind]string{kindArtist: "an artist", kindAlbum: "an album", kindTrack: "a track"} {
+		if got := article(k); got != want {
+			t.Errorf("article(%s) = %q", k, got)
+		}
+	}
+}

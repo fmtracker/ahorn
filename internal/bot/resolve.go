@@ -120,7 +120,7 @@ func catalogErr(err error, notFound error) error {
 func (b *Bot) current(ctx context.Context, viewer snowflake.ID, k kind) (item, error) {
 	link, err := b.link(ctx, viewer)
 	if errors.Is(err, errNoLink) {
-		return item{}, &resolveError{"Name something", fmt.Sprintf("Type a %s, or `/login` so ahorn can use what you're playing.", k)}
+		return item{}, &resolveError{"Name something", fmt.Sprintf("Type %s, or `/login` so ahorn can use what you're playing.", article(k))}
 	}
 	if err != nil {
 		return item{}, err
@@ -141,7 +141,7 @@ func (b *Bot) current(ctx context.Context, viewer snowflake.ID, k kind) (item, e
 			return item{}, err
 		}
 		if len(h.Scrobbles) == 0 {
-			return item{}, &resolveError{"Name something", fmt.Sprintf("You haven't played anything yet, so type a %s.", k)}
+			return item{}, &resolveError{"Name something", fmt.Sprintf("You haven't played anything yet, so type %s.", article(k))}
 		}
 		s := h.Scrobbles[0]
 		artist, track, album = s.Artist, s.Track, s.Album
