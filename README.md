@@ -84,7 +84,8 @@ per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is
 
 ## Commands
 
-- `/fm [user]` the current track, or the last one, with cover art and its play count.
+- `/fm [user] [canvas]` the current track, or the last one, with cover art and its play count;
+  `canvas: true` shows it as an image card (Poppins and Noto Sans, embedded with their OFL).
 - `/recent [user]` plays in pages of 10.
 - `/whoknows artist|album|track [name]` who in the server plays it most, with your rank.
 - `/globalwhoknows artist|album|track [name]` the same over everyone linked to ahorn.

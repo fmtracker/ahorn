@@ -129,6 +129,23 @@ func TestRenderPlaying(t *testing.T) {
 	if !strings.Contains(empty, "Nothing played yet") {
 		t.Error("empty card missing notice")
 	}
+
+	canvas := renderPlaying(playing{
+		Username: "alice", Target: 42, Live: true, Track: "Seeing Red", Artist: "Architects",
+		At: 1700000000, Client: client, Cover: cv, Canvas: []byte{0x89, 'P', 'N', 'G'},
+	}).create(false)
+	if len(canvas.Files) != 1 || canvas.Files[0].Name != canvasFile {
+		t.Fatalf("canvas files = %v, want only the card", canvas.Files)
+	}
+	body = rendered(t, canvas)
+	for _, want := range []string{"attachment://fm.png", "now playing · started <t:1700000000:R> · via mpd", `"custom_id":"/fmrecent/42"`, `"accent_color":1193046`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("canvas card missing %q in %s", want, body)
+		}
+	}
+	if strings.Contains(body, "## Seeing Red") || strings.Contains(body, "attachment://cover.png") {
+		t.Error("canvas card repeats what the image shows")
+	}
 }
 
 func TestRenderRecentPaging(t *testing.T) {

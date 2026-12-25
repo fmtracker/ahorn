@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 
@@ -8,6 +9,8 @@ import (
 	"github.com/disgoorg/disgo/handler"
 	"github.com/disgoorg/snowflake/v2"
 	fmtracker "github.com/fmtracker/libgo"
+
+	fmcard "github.com/elisiei/ahorn/internal/card"
 )
 
 func (b *Bot) onFM(d discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
@@ -49,6 +52,18 @@ func (b *Bot) onFM(d discord.SlashCommandInteractionData, e *handler.CommandEven
 	if np.TrackID != 0 {
 		np.TrackPlays = b.userPlays(e.Ctx, link.DiscordUserID, item{Kind: kindTrack, ID: np.TrackID})
 	}
+	if d.Bool("canvas") && np.Track != "" && np.Cover != nil {
+		// Without a cover there is nothing to blur, so the usual card is shown instead.
+		in := fmcard.FM{Cover: np.Cover.Data, Name: np.Track, Artist: np.Artist, User: np.Username}
+		if np.Album != nil {
+			in.Album = np.Album.Title
+		}
+		if png, err := fmcard.Render(in); err == nil {
+			np.Canvas = png
+		} else {
+			b.Log.Warn("fm card render failed", "err", err)
+		}
+	}
 	return edit(e, renderPlaying(np))
 }
 
@@ -67,7 +82,10 @@ type playing struct {
 	Client     string
 	TrackPlays int64 // from the index, so up to a few minutes behind
 	Cover      *cover
+	Canvas     []byte // the image card of canvas:true, shown instead of the cover and text
 }
+
+const canvasFile = "fm.png"
 
 func renderPlaying(p playing) view {
 	user := md(p.Username, 64)
@@ -116,6 +134,23 @@ func renderPlaying(p playing) view {
 	}
 	if p.TrackPlays > 0 {
 		meta = append(meta, plural(p.TrackPlays, "play"))
+	}
+	if p.Canvas != nil {
+		// The image already names the track, artist, album and user.
+		state := "last played"
+		if p.Live {
+			state = "now playing"
+		}
+		v := card(accent,
+			discord.NewMediaGallery(discord.MediaGalleryItem{
+				Media:       discord.UnfurledMediaItem{URL: "attachment://" + canvasFile},
+				Description: p.Track + " by " + p.Artist,
+			}),
+			discord.NewTextDisplay("-# "+state+" · "+strings.Join(meta, " · ")),
+			recent,
+		)
+		v.Files = []*discord.File{discord.NewFile(canvasFile, "", bytes.NewReader(p.Canvas))}
+		return v
 	}
 	parts = append(parts,
 		discord.NewSmallSeparator(),

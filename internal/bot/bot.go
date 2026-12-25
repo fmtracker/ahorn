@@ -169,9 +169,10 @@ func Commands() []discord.ApplicationCommandCreate {
 			Contexts:         everywhere,
 		},
 		discord.SlashCommandCreate{
-			Name:             "fm",
-			Description:      "Show what you or someone else is listening to",
-			Options:          userOption("Whose listening to show (defaults to you)"),
+			Name:        "fm",
+			Description: "Show what you or someone else is listening to",
+			Options: append(userOption("Whose listening to show (defaults to you)"),
+				discord.ApplicationCommandOptionBool{Name: "canvas", Description: "Show it as an image card"}),
 			IntegrationTypes: installable,
 			Contexts:         everywhere,
 		},
