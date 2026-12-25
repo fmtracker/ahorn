@@ -1,11 +1,14 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,11 +31,12 @@ type fakeCatalog struct {
 }
 
 type fakeUser struct {
-	name    string
-	private bool
-	history []fmtracker.Scrobble // newest first
-	top     map[string][]fmtracker.TopItem
-	total   int // what femme reports as the user's plays
+	name     string
+	private  bool
+	history  []fmtracker.Scrobble // newest first
+	top      map[string][]fmtracker.TopItem
+	total    int                       // what femme reports as the user's plays
+	activity map[string]map[string]int // bucket kind → key → plays
 }
 
 func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -56,6 +60,12 @@ func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		write(fmtracker.User{Username: u.name, IsPrivate: u.private})
 	case len(parts) == 3 && parts[1] == "users":
 		write(fmtracker.Profile{Username: u.name, Totals: fmtracker.Totals{Plays: u.total}})
+	case len(parts) == 5 && parts[3] == "stats" && parts[4] == "activity":
+		var out []fmtracker.Bucket
+		for key, n := range u.activity[q.Get("bucket")] {
+			out = append(out, fmtracker.Bucket{Key: fmtracker.BucketKey(key), Totals: fmtracker.Totals{Plays: n}})
+		}
+		write(out)
 	case len(parts) == 4 && parts[3] == "scrobbles":
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		start := 0
@@ -390,10 +400,10 @@ func TestOverviewProfileAndTopRendering(t *testing.T) {
 		Profile:     &fmtracker.Profile{Username: "alice", CreatedAt: fmtracker.Timestamp{Time: time.Unix(1700000000, 0)}, Totals: fmtracker.Totals{Plays: 12345, ListeningTime: fmtracker.Duration{Duration: 50 * time.Hour}}},
 		All:         &fmtracker.Summary{Artists: 1024, Albums: 2048, Tracks: 4096, CurrentStreakDays: 3, LongestStreakDays: 40},
 		TopArtist:   &fmtracker.TopItem{ID: 7, Name: "Architects", Totals: fmtracker.Totals{Plays: 900}},
-		Weeks:       []int{0, 1, 2, 4, 8},
+		Chart:       []byte("png"),
 		SharedTaste: &taste,
 	}).create(false))
-	for _, want := range []string{"## alice", "<t:1700000000:D>", "**12,345** plays · **2d 2h** listened", "**1,024** artists", "🔥 **3**-day streak · best **40**", "🎤 **Architects** · 900 plays", "`·▁▂▄█` 15 plays", "73% taste in common", `"/top/0/42/artist/all/1"`} {
+	for _, want := range []string{"## alice", "<t:1700000000:D>", "**12,345** plays · **2d 2h** listened", "**1,024** artists", "🔥 **3**-day streak · best **40**", "🎤 **Architects** · 900 plays", "attachment://activity.png", "73% taste in common", `"/top/0/42/artist/all/1"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("profile missing %q in %s", want, body)
 		}
@@ -419,7 +429,6 @@ func TestFormatting(t *testing.T) {
 		{span(50 * time.Hour), "2d 2h"}, {span(90 * time.Minute), "1h 30m"}, {span(5 * time.Minute), "5m"},
 		{flag("se"), "🇸🇪"}, {flag("XYZ"), ""},
 		{ordinal(1), "1st"}, {ordinal(12), "12th"}, {ordinal(23), "23rd"},
-		{sparkline([]int{0, 7, 14}), "·▄█"},
 	} {
 		if c.got != c.want {
 			t.Errorf("got %q, want %q", c.got, c.want)
@@ -641,5 +650,52 @@ func TestUpdatedCard(t *testing.T) {
 	body := rendered(t, renderUpdated([]store.CountIndexedRow{{Kind: 0, Items: 1483}, {Kind: 1, Items: 2000}, {Kind: 2, Items: 3000}}, 3200*time.Millisecond).create(true))
 	if !strings.Contains(body, "**1,483** artists, **2,000** albums and **3,000** tracks") || !strings.Contains(body, "3.2s") {
 		t.Fatalf("updated card = %s", body)
+	}
+}
+
+func TestProfileChartFromActivity(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC) // Friday
+	u := &fakeUser{name: "alice", total: 300, activity: map[string]map[string]int{
+		// femme keys weeks by their Monday and days by date, and leaves empty ones out.
+		"week": {"2026-10-05": 40, "2026-12-14": 90, "2026-12-21": 25},
+		"day":  {"2026-12-24": 20, "2026-12-22": 5, "2026-07-01": 3},
+	}}
+	srv := httptest.NewServer(&fakeCatalog{users: map[string]*fakeUser{"tok-a": u}, revoked: map[string]bool{}})
+	defer srv.Close()
+	b := newTestBot(t, ctx, srv.URL)
+
+	a := b.activity(ctx, b.API.WithToken("tok-a"), "alice", now)
+	if a == nil {
+		t.Fatal("no activity")
+	}
+	want := make([]int, activityWeeks)
+	want[0], want[10], want[11] = 40, 90, 25 // Oct 5 is the first of the 12 weeks, Dec 21 the current
+	for i := range want {
+		if a.Weeks[i] != want[i] {
+			t.Fatalf("weeks = %v, want %v", a.Weeks, want)
+		}
+	}
+	if !a.WeekStart.Equal(time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC)) || a.Days["2026-12-24"] != 20 || !a.Today.Equal(time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("activity = %+v", a)
+	}
+
+	link(t, b, "1", "alice", "tok-a")
+	l, _ := b.Store.GetLink(ctx, "1")
+	v := mustView(t)(b.profile(ctx, 1, 1, l))
+	var chartPNG []byte
+	for _, f := range v.Files {
+		if f.Name == "activity.png" {
+			chartPNG, _ = io.ReadAll(f.Reader)
+		}
+	}
+	if len(chartPNG) < 1000 || !bytes.HasPrefix(chartPNG, []byte("\x89PNG")) {
+		t.Fatalf("no activity chart attached (%d bytes)", len(chartPNG))
+	}
+	if body := rendered(t, v.update()); !strings.Contains(body, `"url":"attachment://activity.png"`) || !strings.Contains(body, "in UTC") {
+		t.Fatalf("profile does not show the chart: %s", body)
+	}
+	if out := os.Getenv("CHART_OUT"); out != "" {
+		_ = os.WriteFile(out, chartPNG, 0o644)
 	}
 }

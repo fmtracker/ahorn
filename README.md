@@ -91,8 +91,9 @@ per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is
 - `/artist`, `/album`, `/track [name]` an overview: genres, year, length, your plays and server
   rank, server and FmTracker listeners, the server's top 3, and for artists their top tracks
   and albums.
-- `/profile [user]` totals, listening time, streaks, all-time favourites, 12 weeks of activity
-  and shared taste with you.
+- `/profile [user]` totals, listening time, streaks, all-time favourites and shared taste with
+  you, with a chart image: plays per week over 12 weeks and a heatmap of plays per day over 26
+  weeks (in UTC; Discord does not tell bots a user's time zone), coloured after their top artist.
 - `/top artists|albums|tracks [period] [user]` paged, with a period menu.
 - `/login` links an account through femme's OAuth device flow (scope `read:private`).
 - `/logout` revokes the token and unlinks.

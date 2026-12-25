@@ -87,21 +87,6 @@ func genres(g []fmtracker.GenreVotes, max int) string {
 	return strings.Join(names, " · ")
 }
 
-var bars = []rune("▁▂▃▄▅▆▇█")
-
-// sparkline draws values as block characters scaled to the largest.
-func sparkline(values []int) string {
-	peak := slices.Max(append([]int{1}, values...))
-	out := make([]rune, len(values))
-	for i, v := range values {
-		out[i] = bars[min(len(bars)-1, v*(len(bars)-1)/peak)]
-		if v == 0 {
-			out[i] = '·'
-		}
-	}
-	return string(out)
-}
-
 // rankMark is the crown for first place, medals for second and third, and the number after.
 func rankMark(rank int) string {
 	switch rank {

@@ -1,8 +1,10 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image/color"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	fmtracker "github.com/fmtracker/libgo"
 
+	"github.com/elisiei/ahorn/internal/chart"
 	"github.com/elisiei/ahorn/internal/store"
 )
 
@@ -44,7 +47,8 @@ type profileView struct {
 	TopArtist   *fmtracker.TopItem
 	TopAlbum    *fmtracker.TopItem
 	TopTrack    *fmtracker.TopItem
-	Weeks       []int // plays per week, oldest first
+	Activity    *chart.Activity
+	Chart       []byte // the activity image, PNG
 	SharedTaste *float64
 	Cover       *cover
 }
@@ -73,7 +77,7 @@ func (b *Bot) profile(ctx context.Context, viewer, target snowflake.ID, link sto
 	wg.Go(func() { p.TopArtist = first(kindArtist) })
 	wg.Go(func() { p.TopAlbum = first(kindAlbum) })
 	wg.Go(func() { p.TopTrack = first(kindTrack) })
-	wg.Go(func() { p.Weeks = b.weeklyPlays(ctx, rd.api, user, now) })
+	wg.Go(func() { p.Activity = b.activity(ctx, rd.api, user, now) })
 	if viewer != target {
 		if own, err := b.link(ctx, viewer); err == nil {
 			wg.Go(func() {
@@ -87,27 +91,70 @@ func (b *Bot) profile(ctx context.Context, viewer, target snowflake.ID, link sto
 	if a := p.TopArtist; a != nil {
 		p.Cover = b.cover(ctx, fmtracker.Named{ID: a.ID, Name: a.Name}, nil)
 	}
+	if a := p.Activity; a != nil && hasPlays(a) {
+		accent := colorBrand
+		if p.Cover != nil {
+			accent = p.Cover.Color
+		}
+		a.Accent = color.RGBA{uint8(accent >> 16), uint8(accent >> 8), uint8(accent), 0xff}
+		png, err := chart.Render(*a)
+		if err != nil {
+			b.Log.Warn("render activity chart", "err", err)
+		}
+		p.Chart = png
+	}
 	return renderProfile(p), true
 }
 
-// weeklyPlays is plays per week over the last activityWeeks weeks, with empty weeks as 0.
-func (b *Bot) weeklyPlays(ctx context.Context, api *fmtracker.Client, user string, now time.Time) []int {
+func hasPlays(a *chart.Activity) bool {
+	for _, n := range a.Weeks {
+		if n > 0 {
+			return true
+		}
+	}
+	for _, n := range a.Days {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// activity is the last activityWeeks weeks of plays per week and chart.HeatWeeks weeks of plays
+// per day, in UTC, or nil when femme cannot say.
+func (b *Bot) activity(ctx context.Context, api *fmtracker.Client, user string, now time.Time) *chart.Activity {
 	now = now.UTC()
-	monday := now.AddDate(0, 0, -((int(now.Weekday()) + 6) % 7)).Truncate(24 * time.Hour)
-	start := monday.AddDate(0, 0, -7*(activityWeeks-1))
-	buckets, err := api.Activity(ctx, user, fmtracker.ByWeek, fmtracker.TimeRange{From: start, TimeZone: "UTC"})
-	if err != nil {
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	monday := today.AddDate(0, 0, -((int(today.Weekday()) + 6) % 7))
+	weekStart := monday.AddDate(0, 0, -7*(activityWeeks-1))
+	dayStart := monday.AddDate(0, 0, -7*(chart.HeatWeeks-1))
+
+	var weekly, daily []fmtracker.Bucket
+	var weekErr, dayErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		weekly, weekErr = api.Activity(ctx, user, fmtracker.ByWeek, fmtracker.TimeRange{From: weekStart, TimeZone: "UTC"})
+	})
+	wg.Go(func() {
+		daily, dayErr = api.Activity(ctx, user, fmtracker.ByDay, fmtracker.TimeRange{From: dayStart, TimeZone: "UTC"})
+	})
+	wg.Wait()
+	if weekErr != nil || dayErr != nil {
 		return nil
 	}
-	byKey := map[string]int{}
-	for _, bk := range buckets {
-		byKey[string(bk.Key)] = bk.Plays
+
+	a := &chart.Activity{WeekStart: weekStart, Today: today, Days: map[string]int{}, Weeks: make([]int, activityWeeks)}
+	byWeek := map[string]int{}
+	for _, bk := range weekly {
+		byWeek[string(bk.Key)] = bk.Plays
 	}
-	weeks := make([]int, activityWeeks)
-	for i := range weeks {
-		weeks[i] = byKey[start.AddDate(0, 0, 7*i).Format(time.DateOnly)]
+	for i := range a.Weeks {
+		a.Weeks[i] = byWeek[weekStart.AddDate(0, 0, 7*i).Format(time.DateOnly)]
 	}
-	return weeks
+	for _, bk := range daily {
+		a.Days[string(bk.Key)] = bk.Plays
+	}
+	return a
 }
 
 func renderProfile(p profileView) view {
@@ -149,19 +196,14 @@ func renderProfile(p profileView) view {
 		parts = append(parts, discord.NewSmallSeparator(), discord.NewTextDisplay("**All-time favourites**\n"+strings.Join(favs, "\n")))
 	}
 
-	var extra []string
-	if len(p.Weeks) > 0 {
-		total := 0
-		for _, n := range p.Weeks {
-			total += n
-		}
-		extra = append(extra, fmt.Sprintf("**Last %d weeks** `%s` %s", activityWeeks, sparkline(p.Weeks), plural(total, "play")))
+	if p.Chart != nil {
+		parts = append(parts, discord.NewMediaGallery(discord.MediaGalleryItem{
+			Media:       discord.UnfurledMediaItem{URL: "attachment://" + chartFile},
+			Description: fmt.Sprintf("Plays per week over the last %d weeks, and plays per day over the last %d weeks, in UTC", activityWeeks, chart.HeatWeeks),
+		}))
 	}
 	if st := p.SharedTaste; st != nil {
-		extra = append(extra, fmt.Sprintf("-# 🤝 %.0f%% taste in common with you", *st))
-	}
-	if len(extra) > 0 {
-		parts = append(parts, discord.NewSmallSeparator(), discord.NewTextDisplay(strings.Join(extra, "\n")))
+		parts = append(parts, discord.NewTextDisplay(fmt.Sprintf("-# 🤝 %.0f%% taste in common with you", *st)))
 	}
 
 	t := p.Target.String()
@@ -175,7 +217,12 @@ func renderProfile(p profileView) view {
 	v := card(colorBrand, parts...)
 	if p.Cover != nil {
 		v = card(p.Cover.Color, parts...)
-		v.Files = []*discord.File{p.Cover.file()}
+		v.Files = append(v.Files, p.Cover.file())
+	}
+	if p.Chart != nil {
+		v.Files = append(v.Files, discord.NewFile(chartFile, "", bytes.NewReader(p.Chart)))
 	}
 	return v
 }
+
+const chartFile = "activity.png"
