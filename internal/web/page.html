@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{.Title}} · FmTracker</title>
+<style>
+  :root { color-scheme: dark; --bg: #0b0b10; --card: #15151d; --line: #262633; --text: #ececf1;
+    --dim: #9a9aae; --brand: #8b5cf6; --brand-hi: #a78bfa; --bad: #ef4444; --ok: #22c55e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    background: radial-gradient(circle at 50% -20%, #2a1d52 0, var(--bg) 60%); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { width: 100%; max-width: 400px; background: var(--card); border: 1px solid var(--line);
+    border-radius: 16px; padding: 28px; box-shadow: 0 20px 60px #0008; }
+  .brand { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 13px;
+    font-weight: 600; letter-spacing: .04em; text-transform: uppercase; margin-bottom: 18px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--brand); box-shadow: 0 0 12px var(--brand); }
+  h1 { font-size: 21px; margin: 0 0 6px; }
+  p { margin: 0 0 16px; color: var(--dim); }
+  strong { color: var(--text); }
+  label { display: block; font-size: 13px; color: var(--dim); margin: 14px 0 6px; }
+  input { width: 100%; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--line);
+    background: #0e0e14; color: var(--text); font: inherit; }
+  input:focus { outline: 2px solid var(--brand); outline-offset: -1px; }
+  input.code { font: 600 20px/1 ui-monospace, monospace; letter-spacing: .2em; text-align: center; text-transform: uppercase; }
+  .row { display: flex; gap: 10px; margin-top: 22px; }
+  button { flex: 1; padding: 11px 14px; border-radius: 10px; border: 1px solid var(--line); font: 600 15px/1 inherit;
+    cursor: pointer; background: #1f1f2b; color: var(--text); }
+  button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+  button.primary:hover { background: var(--brand-hi); }
+  .error { background: #ef44441a; border: 1px solid #ef444455; color: #fca5a5; padding: 10px 12px; border-radius: 10px; margin-bottom: 4px; }
+  .app { display: flex; align-items: center; gap: 14px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; margin: 16px 0; }
+  .icon { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; font-weight: 700; font-size: 20px;
+    background: linear-gradient(135deg, var(--brand), #ec4899); color: #fff; flex: none; }
+  .app small { display: block; color: var(--dim); }
+  ul { margin: 0; padding-left: 18px; color: var(--text); }
+  li { margin: 6px 0; }
+  .foot { margin-top: 18px; font-size: 13px; color: var(--dim); }
+  .status { font-size: 40px; line-height: 1; margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand"><span class="dot"></span>FmTracker</div>
+
+  {{if eq .Step "login"}}
+  <h1>{{.Title}}</h1>
+  <p>{{.Lead}}</p>
+  {{with .Error}}<div class="error" role="alert">{{.}}</div>{{end}}
+  <form method="post" action="{{.Action}}" autocomplete="on">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="action" value="login">
+    {{range .Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">{{end}}
+    {{if .AskCode}}
+    <label for="user_code">Code</label>
+    <input class="code" id="user_code" name="user_code" value="{{.UserCode}}" maxlength="16" required autocomplete="off" spellcheck="false">
+    {{end}}
+    <label for="username">Username</label>
+    <input id="username" name="username" value="{{.Username}}" maxlength="64" required autocomplete="username" autocapitalize="off">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" maxlength="256" required autocomplete="current-password">
+    <div class="row"><button class="primary" type="submit">Sign in</button></div>
+  </form>
+  <p class="foot">Your password goes to FmTracker only and is never stored here.</p>
+
+  {{else if eq .Step "review"}}
+  <h1>{{.Title}}</h1>
+  <p>Signed in as <strong>{{.Username}}</strong>.</p>
+  {{with .Error}}<div class="error" role="alert">{{.}}</div>{{end}}
+  <div class="app">
+    <div class="icon">{{.Initial}}</div>
+    <div><strong>{{.AppName}}</strong><small>by {{.AppOwner}}</small></div>
+  </div>
+  <p>It will be able to:</p>
+  <ul>{{range .Scopes}}<li>{{.}}</li>{{end}}</ul>
+  {{with .ReturnTo}}<p class="foot">You'll return to <strong>{{.}}</strong> afterwards.</p>{{end}}
+  <form method="post" action="{{.Action}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    {{range .Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">{{end}}
+    <div class="row">
+      <button type="submit" name="action" value="deny">Deny</button>
+      <button class="primary" type="submit" name="action" value="approve">Approve</button>
+    </div>
+  </form>
+  <p class="foot">You can revoke access anytime from your FmTracker account.</p>
+
+  {{else}}
+  <div class="status">{{if .OK}}✓{{else}}✕{{end}}</div>
+  <h1>{{.Title}}</h1>
+  <p>{{.Lead}}</p>
+  {{end}}
+</main>
+</body>
+</html>

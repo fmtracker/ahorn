@@ -1,10 +1,10 @@
 version: "2"
 sql:
-  - engine: "sqlite"
-    schema: "internal/store/schema.sql"
+  - engine: "postgresql"
+    schema: "internal/store/migrations"
     queries: "internal/store/queries.sql"
     gen:
       go:
         package: "store"
         out: "internal/store"
-        sql_package: "database/sql"
+        sql_package: "pgx/v5"

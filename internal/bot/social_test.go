@@ -1,0 +1,554 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+	fmtracker "github.com/fmtracker/libgo"
+
+	"github.com/elisiei/ahorn/internal/store"
+)
+
+// fakeCatalog is a femme with users, their history and top lists, and a catalog.
+type fakeCatalog struct {
+	mu      sync.Mutex
+	users   map[string]*fakeUser // by token
+	revoked map[string]bool
+}
+
+type fakeUser struct {
+	name    string
+	private bool
+	history []fmtracker.Scrobble // newest first
+	top     map[string][]fmtracker.TopItem
+}
+
+func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	u := f.users[token]
+	if f.revoked[token] {
+		u = nil
+	}
+	write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	q := r.URL.Query()
+	switch {
+	case r.URL.Path == "/v1/me":
+		if u == nil {
+			w.WriteHeader(401)
+			_, _ = w.Write([]byte(`{"error":{"code":"unauthorized","message":"missing or invalid token"}}`))
+			return
+		}
+		write(fmtracker.User{Username: u.name, IsPrivate: u.private})
+	case len(parts) == 4 && parts[3] == "scrobbles":
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		start := 0
+		if before := q.Get("before"); before != "" {
+			start, _ = strconv.Atoi(before)
+		}
+		end := min(start+limit, len(u.history))
+		page := fmtracker.History{Scrobbles: u.history[start:end]}
+		if end < len(u.history) {
+			page.Next = strconv.Itoa(end)
+		}
+		write(page)
+	case len(parts) == 5 && parts[3] == "top":
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		offset, _ := strconv.Atoi(q.Get("offset"))
+		list := u.top[parts[4]]
+		offset = min(offset, len(list))
+		write(map[string]any{"items": list[offset:min(offset+limit, len(list))]})
+	case len(parts) == 3 && parts[1] == "artists":
+		id, _ := strconv.ParseInt(parts[2], 10, 64)
+		write(fmtracker.Artist{Named: fmtracker.Named{ID: id, Name: fmt.Sprintf("Artist %d", id)}, Plays: 9000, Listeners: 300, Country: "fr",
+			Genres: []fmtracker.GenreVotes{{Named: fmtracker.Named{Name: "metalcore"}, Votes: 5}, {Named: fmtracker.Named{Name: "djent"}, Votes: 9}}})
+	case len(parts) == 3 && (parts[1] == "albums" || parts[1] == "tracks"):
+		id, _ := strconv.ParseInt(parts[2], 10, 64)
+		write(fmtracker.Track{Titled: fmtracker.Titled{ID: id, Title: fmt.Sprintf("Item %d", id)}, Artist: fmtracker.Named{ID: 7, Name: "Architects"}, Plays: 900, Listeners: 30, ReleaseYear: 2022})
+	case len(parts) >= 3 && parts[1] == "art":
+		w.Header().Set("Content-Type", "image/svg+xml")
+		_, _ = w.Write([]byte("<svg/>"))
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func scrobble(id int64, at int64, artist fmtracker.Named, track fmtracker.Titled, album *fmtracker.Titled) fmtracker.Scrobble {
+	return fmtracker.Scrobble{ID: id, ListenedAt: fmtracker.Timestamp{Time: time.Unix(at, 0)}, Artist: artist, Track: track, Album: album}
+}
+
+var (
+	architects = fmtracker.Named{ID: 7, Name: "Architects"}
+	gojira     = fmtracker.Named{ID: 8, Name: "Gojira"}
+	seeingRed  = fmtracker.Titled{ID: 9, Title: "Seeing Red"}
+	theSky     = fmtracker.Titled{ID: 11, Title: "The Sky"}
+)
+
+func link(t *testing.T, b *Bot, userID, name, token string) store.Link {
+	t.Helper()
+	ctx := context.Background()
+	if err := b.Store.UpsertLink(ctx, store.UpsertLinkParams{DiscordUserID: userID, FmUsername: name, AccessToken: token, CreatedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := b.Store.GetLink(ctx, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func plays(t *testing.T, b *Bot, userID string, k kind, id int64) int64 {
+	t.Helper()
+	return b.userPlays(context.Background(), userID, item{Kind: k, ID: id})
+}
+
+func TestIndexRebuildAndIncrementalUpdate(t *testing.T) {
+	ctx := context.Background()
+	alice := &fakeUser{
+		name:    "alice",
+		history: []fmtracker.Scrobble{scrobble(2, 200, architects, seeingRed, &theSky)},
+		top: map[string][]fmtracker.TopItem{
+			"artists": {{ID: 7, Name: "Architects", Totals: fmtracker.Totals{Plays: 40}}, {ID: 8, Name: "Gojira", Totals: fmtracker.Totals{Plays: 3}}},
+			"albums":  {{ID: 11, Name: "The Sky", Artist: "Architects", Totals: fmtracker.Totals{Plays: 25}}},
+			"tracks":  {{ID: 9, Name: "Seeing Red", Artist: "Architects", Totals: fmtracker.Totals{Plays: 12}}},
+		},
+	}
+	fake := &fakeCatalog{users: map[string]*fakeUser{"tok-a": alice}, revoked: map[string]bool{}}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	b := newTestBot(t, ctx, srv.URL)
+	l := link(t, b, "1", "alice", "tok-a")
+
+	if err := b.fullIndex(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if got := plays(t, b, "1", kindArtist, 7); got != 40 {
+		t.Fatalf("artist plays after rebuild = %d", got)
+	}
+	if got := plays(t, b, "1", kindAlbum, 11); got != 25 {
+		t.Fatalf("album plays after rebuild = %d", got)
+	}
+	l, _ = b.Store.GetLink(ctx, "1")
+	if l.IndexedAt == 0 || l.CursorID != 2 || l.CursorAt != 200 {
+		t.Fatalf("index state = %+v", l)
+	}
+
+	// Two new plays arrive; the play at the cursor and older ones are not counted again.
+	fake.mu.Lock()
+	alice.history = append([]fmtracker.Scrobble{
+		scrobble(4, 400, gojira, fmtracker.Titled{ID: 10, Title: "Stranded"}, nil),
+		scrobble(3, 300, architects, seeingRed, &theSky),
+	}, alice.history...)
+	fake.mu.Unlock()
+	stale := l
+	if err := b.updateIndex(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		k    kind
+		id   int64
+		want int64
+	}{{kindArtist, 7, 41}, {kindArtist, 8, 4}, {kindTrack, 9, 13}, {kindTrack, 10, 1}, {kindAlbum, 11, 26}} {
+		if got := plays(t, b, "1", c.k, c.id); got != c.want {
+			t.Errorf("%s %d plays = %d, want %d", c.k, c.id, got, c.want)
+		}
+	}
+	if it, err := b.Store.GetItem(ctx, store.GetItemParams{Kind: int16(kindTrack), ID: 10}); err != nil || it.Name != "Stranded" || it.Artist != "Gojira" {
+		t.Fatalf("new track item = %+v, %v", it, err)
+	}
+	// Another process with the old cursor must not count them twice.
+	if err := b.updateIndex(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if got := plays(t, b, "1", kindArtist, 7); got != 41 {
+		t.Fatalf("plays after a stale update = %d, want 41", got)
+	}
+
+	// A revoked token drops the link and its index.
+	fake.mu.Lock()
+	fake.revoked["tok-a"] = true
+	fake.mu.Unlock()
+	if err := b.fullIndex(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.link(ctx, 1); err == nil {
+		t.Fatal("revoked link survived")
+	}
+	if got := plays(t, b, "1", kindArtist, 7); got != 0 {
+		t.Fatalf("index of a revoked link = %d plays", got)
+	}
+}
+
+// socialBot has four linked users. alice, bob and cara were seen in server 100; dan was not.
+// cara's profile is private.
+func socialBot(t *testing.T) *Bot {
+	t.Helper()
+	ctx := context.Background()
+	srv := httptest.NewServer(&fakeCatalog{users: map[string]*fakeUser{}})
+	t.Cleanup(srv.Close)
+	b := newTestBot(t, ctx, srv.URL)
+	now := time.Now().Unix()
+	for i, u := range []struct {
+		id, name string
+		plays    int64
+		private  bool
+		guild    bool
+	}{{"1", "alice", 50, false, true}, {"2", "bob", 80, false, true}, {"3", "cara", 99, true, true}, {"4", "dan", 120, false, false}} {
+		link(t, b, u.id, u.name, "tok-"+u.id)
+		if _, err := b.Store.SetIndexed(ctx, store.SetIndexedParams{IndexedAt: now, IsPrivate: u.private, DiscordUserID: u.id, AccessToken: "tok-" + u.id}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Store.SetPlays(ctx, store.SetPlaysParams{DiscordUserID: u.id, Kind: int16(kindArtist), ItemID: 7, Plays: u.plays}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Store.SetPlays(ctx, store.SetPlaysParams{DiscordUserID: u.id, Kind: int16(kindTrack), ItemID: 9, Plays: int64(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+		if u.guild {
+			if err := b.Store.SeeGuildUser(ctx, store.SeeGuildUserParams{GuildID: "100", DiscordUserID: u.id, DisplayName: strings.ToUpper(u.name), SeenAt: now}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := upsertItems(ctx, b.Store.Queries, []itemRow{
+		{itemKey{kindArtist, 7}, "Architects", ""},
+		{itemKey{kindTrack, 9}, "Seeing Red", "Architects"},
+		{itemKey{kindTrack, 10}, "Red Rising", "Other"},
+		{itemKey{kindAlbum, 11}, "The Sky", "Architects"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestWhoKnowsServerAndGlobal(t *testing.T) {
+	ctx := context.Background()
+	b := socialBot(t)
+	guild := snowflake.ID(100)
+
+	// alice asks in the server: cara is private, dan is elsewhere.
+	v, ok := b.whoKnows(ctx, asker{user: 1, guild: &guild}, kindArtist, "Architects", false)
+	if !ok {
+		t.Fatalf("who knows failed: %s", rendered(t, v.update()))
+	}
+	body := rendered(t, v.update())
+	bob, alice := strings.Index(body, "**BOB**"), strings.Index(body, "__**ALICE**__")
+	if bob < 0 || alice < 0 || bob > alice || strings.Contains(body, "CARA") || strings.Contains(body, "DAN") {
+		t.Fatalf("server list = %s", body)
+	}
+	for _, want := range []string{"Who knows in this server", "2 listeners · 130 plays", "👑 **BOB** · 80 plays", "On FmTracker: 300 listeners", `"custom_id":"/wk/g/artist/7"`, `"custom_id":"/ov/artist/7"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("server list missing %q", want)
+		}
+	}
+
+	// cara sees herself, private or not.
+	if body := rendered(t, mustView(t)(b.whoKnows(ctx, asker{user: 3, guild: &guild}, kindArtist, "id:7", false)).update()); !strings.Contains(body, "👑 __**CARA**__ · 99 plays") {
+		t.Fatalf("private viewer list = %s", body)
+	}
+
+	// Globally dan leads, and names are FmTracker usernames.
+	body = rendered(t, mustView(t)(b.whoKnows(ctx, asker{user: 1}, kindArtist, "architects", false)).update())
+	for _, want := range []string{"Who knows on ahorn", "👑 **dan** · 120 plays", "🥈 **bob**", "🥉 __**alice**__", "3 listeners"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("global list missing %q in %s", want, body)
+		}
+	}
+	if strings.Contains(body, "cara") || strings.Contains(body, "/wk/s/") {
+		t.Errorf("global list outside a server shows cara or a server button: %s", body)
+	}
+}
+
+func mustView(t *testing.T) func(view, bool) view {
+	return func(v view, ok bool) view {
+		t.Helper()
+		if !ok {
+			t.Fatalf("view failed: %s", rendered(t, v.update()))
+		}
+		return v
+	}
+}
+
+func TestWhoKnowsViewerBelowTheList(t *testing.T) {
+	ctx := context.Background()
+	b := socialBot(t)
+	// 20 more listeners above alice push her off the list.
+	for i := range 20 {
+		id := strconv.Itoa(10 + i)
+		link(t, b, id, "u"+id, "tok-"+id)
+		if err := b.Store.SetPlays(ctx, store.SetPlaysParams{DiscordUserID: id, Kind: int16(kindArtist), ItemID: 7, Plays: int64(200 + i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v := mustView(t)(b.whoKnows(ctx, asker{user: 1}, kindArtist, "id:7", true))
+	body := rendered(t, v.update())
+	if !strings.Contains(body, "`23` __**alice**__ · 50 plays") || strings.Count(body, " plays") < whoKnowsShown {
+		t.Fatalf("viewer row = %s", body)
+	}
+}
+
+func TestResolveAndSearch(t *testing.T) {
+	ctx := context.Background()
+	b := socialBot(t)
+	for _, c := range []struct {
+		k     kind
+		query string
+		want  int64
+	}{{kindArtist, "architects", 7}, {kindTrack, "Architects - Seeing Red", 9}, {kindTrack, "id:10", 10}, {kindAlbum, "the sky", 11}} {
+		it, err := b.resolve(ctx, 1, c.k, c.query)
+		if err != nil || it.ID != c.want {
+			t.Errorf("resolve(%s %q) = %+v, %v", c.k, c.query, it, err)
+		}
+	}
+	if _, err := b.resolve(ctx, 1, kindArtist, "Nobody Played This"); err == nil {
+		t.Fatal("unknown name resolved")
+	}
+
+	own, err := b.Store.SearchUserItems(ctx, store.SearchUserItemsParams{DiscordUserID: "1", Kind: int16(kindTrack), Pattern: likePattern("red"), Lim: 25})
+	if err != nil || len(own) != 1 || own[0].ID != 9 {
+		t.Fatalf("own search = %+v, %v", own, err)
+	}
+	anyone, err := b.Store.SearchItems(ctx, store.SearchItemsParams{Kind: int16(kindTrack), Pattern: likePattern("red"), Lim: 25})
+	if err != nil || len(anyone) != 2 || anyone[0].Name != "Seeing Red" && anyone[0].Name != "Red Rising" {
+		t.Fatalf("catalog search = %+v, %v", anyone, err)
+	}
+	// Matching the artist finds its albums and tracks too.
+	if byArtist, _ := b.Store.SearchItems(ctx, store.SearchItemsParams{Kind: int16(kindAlbum), Pattern: likePattern("architects"), Lim: 25}); len(byArtist) != 1 {
+		t.Fatalf("search by artist = %+v", byArtist)
+	}
+}
+
+// memberRest answers GetMember for one user and says everyone else left.
+type memberRest struct {
+	rest.Rest
+	present snowflake.ID
+}
+
+func (m memberRest) GetMember(_ snowflake.ID, userID snowflake.ID, _ ...rest.RequestOpt) (*discord.Member, error) {
+	if userID == m.present {
+		return &discord.Member{User: discord.User{ID: userID, Username: "bob"}}, nil
+	}
+	return nil, &rest.Error{Code: rest.JSONErrorCodeUnknownMember}
+}
+
+func TestStaleMembersAreChecked(t *testing.T) {
+	ctx := context.Background()
+	b := socialBot(t)
+	old := time.Now().Add(-2 * verifyAfter).Unix()
+	for _, id := range []string{"1", "2"} {
+		if err := b.Store.SeeGuildUser(ctx, store.SeeGuildUserParams{GuildID: "100", DiscordUserID: id, DisplayName: "x" + id, SeenAt: old}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guild := snowflake.ID(100)
+	rows, err := b.guildTop(ctx, asker{user: 3, guild: &guild, rest: memberRest{present: 2}}, item{Kind: kindArtist, ID: 7}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, r := range rows {
+		names = append(names, r.Name)
+	}
+	// alice left and is forgotten; bob is still there, with his name refreshed.
+	if strings.Join(names, ",") != "CARA,bob" {
+		t.Fatalf("rows = %v", names)
+	}
+}
+
+func TestOverviewProfileAndTopRendering(t *testing.T) {
+	ctx := context.Background()
+	b := socialBot(t)
+	guild := snowflake.ID(100)
+	body := rendered(t, mustView(t)(b.overview(ctx, asker{user: 1, guild: &guild}, kindArtist, "id:7")).update())
+	for _, want := range []string{"🎤 Artist", "## Architects", "🇫🇷", "djent · metalcore", "**You** · 50 plays · 2nd in the server", "300 listeners · 9,000 plays", "👑 BOB 80", "**Your top tracks**", "Seeing Red · 1 play", `"/wk/s/artist/7"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("overview missing %q in %s", want, body)
+		}
+	}
+
+	taste := 73.4
+	body = rendered(t, renderProfile(profileView{
+		Target:      42,
+		Profile:     &fmtracker.Profile{Username: "alice", CreatedAt: fmtracker.Timestamp{Time: time.Unix(1700000000, 0)}, Totals: fmtracker.Totals{Plays: 12345, ListeningTime: fmtracker.Duration{Duration: 50 * time.Hour}}},
+		All:         &fmtracker.Summary{Artists: 1024, Albums: 2048, Tracks: 4096, CurrentStreakDays: 3, LongestStreakDays: 40},
+		TopArtist:   &fmtracker.TopItem{ID: 7, Name: "Architects", Totals: fmtracker.Totals{Plays: 900}},
+		Weeks:       []int{0, 1, 2, 4, 8},
+		SharedTaste: &taste,
+	}).create(false))
+	for _, want := range []string{"## alice", "<t:1700000000:D>", "**12,345** plays · **2d 2h** listened", "**1,024** artists", "🔥 **3**-day streak · best **40**", "🎤 **Architects** · 900 plays", "`·▁▂▄█` 15 plays", "73% taste in common", `"/top/0/42/artist/all/1"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("profile missing %q in %s", want, body)
+		}
+	}
+
+	items := make([]fmtracker.TopItem, topPageSize)
+	for i := range items {
+		items[i] = fmtracker.TopItem{ID: int64(i), Name: fmt.Sprintf("Track %d", i), Artist: "Architects", Totals: fmtracker.Totals{Plays: 100 - i}}
+	}
+	body = rendered(t, renderTop(topView{Owner: 1, Target: 2, Username: "alice", Kind: kindTrack, Period: periodOf("30d"), Page: 2, Items: items, More: true}).update())
+	for _, want := range []string{"Top tracks · last 30 days", "`11` **Track 0** — Architects · 100 plays", `"custom_id":"/topp/1/2/track"`, `"value":"30d","default":true`, `"/top/1/2/track/30d/1"`, `"/top/1/2/track/30d/3"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("top missing %q in %s", want, body)
+		}
+	}
+}
+
+func TestFormatting(t *testing.T) {
+	for _, c := range []struct{ got, want string }{
+		{num(1234567), "1,234,567"}, {num(-1000), "-1,000"}, {num(999), "999"},
+		{plural(1, "play"), "1 play"}, {plural(2000, "play"), "2,000 plays"},
+		{clock(220 * time.Second), "3:40"}, {clock(3723 * time.Second), "1:02:03"},
+		{span(50 * time.Hour), "2d 2h"}, {span(90 * time.Minute), "1h 30m"}, {span(5 * time.Minute), "5m"},
+		{flag("se"), "🇸🇪"}, {flag("XYZ"), ""},
+		{ordinal(1), "1st"}, {ordinal(12), "12th"}, {ordinal(23), "23rd"},
+		{sparkline([]int{0, 7, 14}), "·▄█"},
+	} {
+		if c.got != c.want {
+			t.Errorf("got %q, want %q", c.got, c.want)
+		}
+	}
+}
+
+func TestCommandsAreValid(t *testing.T) {
+	for _, c := range Commands() {
+		cmd := c.(discord.SlashCommandCreate)
+		if len(cmd.Description) > 100 || len(cmd.Name) > 32 {
+			t.Errorf("/%s: name or description too long", cmd.Name)
+		}
+		for _, o := range cmd.Options {
+			if sub, ok := o.(discord.ApplicationCommandOptionSubCommand); ok && len(sub.Description) > 100 {
+				t.Errorf("/%s %s: description too long", cmd.Name, sub.Name)
+			}
+		}
+	}
+}
+
+func TestNoEmptyTextDisplays(t *testing.T) {
+	v := renderOverview(overviewView{Item: item{Kind: kindArtist, ID: 7, Name: "Architects"}, Linked: true})
+	if body := rendered(t, v.update()); strings.Contains(body, `"content":""`) {
+		t.Fatalf("empty text display: %s", body)
+	}
+	if body := rendered(t, renderWhoKnows(whoKnowsView{Item: item{Kind: kindArtist, ID: 7, Name: "Architects"}, Global: true}).update()); strings.Contains(body, `"content":""`) {
+		t.Fatalf("empty text display: %s", body)
+	}
+}
+
+func TestSearchIsUnicodeAware(t *testing.T) {
+	ctx := context.Background()
+	b := socialBot(t)
+	if err := upsertItems(ctx, b.Store.Queries, []itemRow{{itemKey{kindArtist, 50}, "ÉCOLE Ångström", ""}}); err != nil {
+		t.Fatal(err)
+	}
+	// femme gives names in any case; matching must not depend on the database's locale.
+	if it, err := b.resolve(ctx, 1, kindArtist, "école ångström"); err != nil || it.ID != 50 {
+		t.Fatalf("resolve = %+v, %v", it, err)
+	}
+	found, err := b.Store.SearchItems(ctx, store.SearchItemsParams{Kind: int16(kindArtist), Pattern: likePattern("ångs"), Lim: 25})
+	if err != nil || len(found) != 1 {
+		t.Fatalf("search = %+v, %v", found, err)
+	}
+	// LIKE wildcards in what people type are literal.
+	if found, _ := b.Store.SearchItems(ctx, store.SearchItemsParams{Kind: int16(kindArtist), Pattern: likePattern("%"), Lim: 25}); len(found) != 0 {
+		t.Fatalf("%% matched %+v", found)
+	}
+}
+
+func TestConcurrentIndexWritersDoNotDeadlock(t *testing.T) {
+	ctx := context.Background()
+	// Many users who all play the same items, indexed at once from both ends of the item list.
+	users := map[string]*fakeUser{}
+	for i := range 12 {
+		var artists []fmtracker.TopItem
+		for j := range 300 {
+			id := int64(j)
+			if i%2 == 1 {
+				id = int64(299 - j)
+			}
+			artists = append(artists, fmtracker.TopItem{ID: id + 1, Name: fmt.Sprintf("A%d-%d", id, i), Totals: fmtracker.Totals{Plays: 300 - j}})
+		}
+		users[fmt.Sprintf("tok-%d", i)] = &fakeUser{name: fmt.Sprintf("u%d", i), top: map[string][]fmtracker.TopItem{"artists": artists}}
+	}
+	srv := httptest.NewServer(&fakeCatalog{users: users, revoked: map[string]bool{}})
+	defer srv.Close()
+	b := newTestBot(t, ctx, srv.URL)
+	var links []store.Link
+	for i := range 12 {
+		links = append(links, link(t, b, strconv.Itoa(i+1), fmt.Sprintf("u%d", i), fmt.Sprintf("tok-%d", i)))
+	}
+	var wg sync.WaitGroup
+	for _, l := range links {
+		wg.Go(func() {
+			if err := b.fullIndex(ctx, l); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	for i := range 12 {
+		if got := plays(t, b, strconv.Itoa(i+1), kindArtist, 1); got == 0 {
+			t.Errorf("user %d not indexed", i)
+		}
+	}
+}
+
+func TestRelinkDropsTheOldIndex(t *testing.T) {
+	ctx := context.Background()
+	fake := &fakeOAuth{}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	b := newTestBot(t, ctx, srv.URL)
+	link(t, b, "7", "old", "old-tok")
+	if err := b.Store.SetPlays(ctx, store.SetPlaysParams{DiscordUserID: "7", Kind: int16(kindArtist), ItemID: 1, Plays: 99}); err != nil {
+		t.Fatal(err)
+	}
+	b.finishLogin(ctx, 7, &fmtracker.AppToken{AccessToken: "new-tok"})
+	if got := plays(t, b, "7", kindArtist, 1); got != 0 {
+		t.Fatalf("plays of the previous account survived relinking: %d", got)
+	}
+}
+
+func TestUnidentifiedItemsAreNotCounted(t *testing.T) {
+	names, adds := tally([]fmtracker.Scrobble{
+		scrobble(1, 1, fmtracker.Named{Name: "Unknown"}, fmtracker.Titled{Title: "Unmatched"}, nil),
+		scrobble(2, 2, architects, seeingRed, nil),
+	})
+	if len(names) != 2 || len(adds.ItemIds) != 2 {
+		t.Fatalf("tally kept unidentified items: %+v %+v", names, adds)
+	}
+	for _, id := range adds.ItemIds {
+		if id == 0 {
+			t.Fatal("ID 0 counted")
+		}
+	}
+}
+
+func TestUpdateForAReplacedLinkCountsNothing(t *testing.T) {
+	ctx := context.Background()
+	old := &fakeUser{name: "old", history: []fmtracker.Scrobble{scrobble(1, 100, architects, seeingRed, nil)}}
+	srv := httptest.NewServer(&fakeCatalog{users: map[string]*fakeUser{"old-tok": old}, revoked: map[string]bool{}})
+	defer srv.Close()
+	b := newTestBot(t, ctx, srv.URL)
+	stale := link(t, b, "7", "old", "old-tok") // cursor (0, 0)
+	stale.IndexedAt = 1
+	// The user links another account while an update for the old one is under way.
+	link(t, b, "7", "new", "new-tok")
+	if err := b.updateIndex(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if got := plays(t, b, "7", kindArtist, architects.ID); got != 0 {
+		t.Fatalf("the old account's plays landed on the new link: %d", got)
+	}
+}

@@ -4,9 +4,38 @@
 
 package store
 
+type GuildUser struct {
+	GuildID       string
+	DiscordUserID string
+	DisplayName   string
+	SeenAt        int64
+}
+
+type Item struct {
+	Kind      int16
+	ID        int64
+	Name      string
+	Artist    string
+	NameKey   string
+	ArtistKey string
+}
+
 type Link struct {
 	DiscordUserID string
 	FmUsername    string
-	SessionToken  string
+	AccessToken   string
+	Scope         string
 	CreatedAt     int64
+	IsPrivate     bool
+	IndexedAt     int64
+	UpdatedAt     int64
+	CursorAt      int64
+	CursorID      int64
+}
+
+type Play struct {
+	DiscordUserID string
+	Kind          int16
+	ItemID        int64
+	Plays         int64
 }

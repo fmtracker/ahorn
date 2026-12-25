@@ -1,316 +1,350 @@
+// Package bot holds ahorn's slash commands, buttons and their Components V2 views.
 package bot
 
 import (
-	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
-	"net/http"
-	"strings"
+	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
 	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
 
-	"github.com/elisiei/ahorn/internal/femme"
+	fmtracker "github.com/fmtracker/libgo"
+
 	"github.com/elisiei/ahorn/internal/store"
 )
 
-// NOTE: username/password auth is temporal
+type Bot struct {
+	// API has no token: it is the bot's own client, with its app's API key. Calls for a user go
+	// through API.WithToken, which shares its connections.
+	API *fmtracker.Client
+	// OAuth is the device flow of ahorn's app.
+	OAuth *fmtracker.OAuth
+	Store *store.Store
+	Log   *slog.Logger
 
-const (
-	loginModalID   = "/fm_login"
-	usernameInput  = "fm_username"
-	passwordInput  = "fm_password"
-	accentColor    = 0x5865f2
-	maxRecentText  = 3900
-	maxRecentPages = 20
-)
+	ctx context.Context
+	wg  sync.WaitGroup
+	art *artCache
 
-var markdownEscaper = strings.NewReplacer(
-	`*`, `\*`, `_`, `\_`, "`", "\\`", `~`, `\~`, `|`, `\|`, `>`, `\>`,
-)
+	mu     sync.Mutex
+	logins map[snowflake.ID]*pendingLogin
+
+	indexMu  sync.Mutex
+	indexing map[string]bool
+	kick     chan struct{} // wakes the indexer, such as after a login
+
+	seenMu     sync.Mutex
+	seen       map[sighting]time.Time
+	guildNames map[snowflake.ID]guildName
+}
+
+// New creates the bot for the app with clientID. Background work (pending logins) stops when ctx
+// is done; Wait blocks until it has.
+func New(ctx context.Context, api *fmtracker.Client, clientID string, st *store.Store, log *slog.Logger) *Bot {
+	return &Bot{
+		API:        api,
+		OAuth:      api.OAuth(clientID),
+		Store:      st,
+		Log:        log,
+		ctx:        ctx,
+		art:        newArtCache(),
+		logins:     make(map[snowflake.ID]*pendingLogin),
+		indexing:   make(map[string]bool),
+		kick:       make(chan struct{}, 1),
+		seen:       make(map[sighting]time.Time),
+		guildNames: make(map[snowflake.ID]guildName),
+	}
+}
+
+// wake asks the indexer to look for work now.
+func (b *Bot) wake() {
+	select {
+	case b.kick <- struct{}{}:
+	default:
+	}
+}
+
+// Wait blocks until background work has finished after the bot's context is done.
+func (b *Bot) Wait() { b.wg.Wait() }
 
 var (
-	errNotLinked  = errors.New("Not linked. Use `/login` first.")
-	errExpired    = errors.New("FmTracker session expired. Use `/login` again.")
-	errBadSession = errors.New("Could not reach the FmTracker API.")
+	everywhere = []discord.InteractionContextType{
+		discord.InteractionContextTypeGuild,
+		discord.InteractionContextTypeBotDM,
+		discord.InteractionContextTypePrivateChannel,
+	}
+	installable = []discord.ApplicationIntegrationType{
+		discord.ApplicationIntegrationTypeGuildInstall,
+		discord.ApplicationIntegrationTypeUserInstall,
+	}
 )
 
-type Bot struct {
-	API   *femme.Client
-	Store *store.Queries
+func userOption(description string) []discord.ApplicationCommandOption {
+	return []discord.ApplicationCommandOption{discord.ApplicationCommandOptionUser{Name: "user", Description: description}}
+}
+
+func nameOption(k kind) discord.ApplicationCommandOption {
+	return discord.ApplicationCommandOptionString{
+		Name:         "name",
+		Description:  fmt.Sprintf("The %s (defaults to what you're playing)", k),
+		Autocomplete: true,
+	}
+}
+
+// itemSubcommands are artist, album and track subcommands, each with a name to autocomplete.
+func itemSubcommands(describe func(kind) string) []discord.ApplicationCommandOption {
+	var subs []discord.ApplicationCommandOption
+	for _, k := range []kind{kindArtist, kindAlbum, kindTrack} {
+		subs = append(subs, discord.ApplicationCommandOptionSubCommand{
+			Name: k.String(), Description: describe(k), Options: []discord.ApplicationCommandOption{nameOption(k)},
+		})
+	}
+	return subs
+}
+
+func overviewCommand(k kind) discord.SlashCommandCreate {
+	return discord.SlashCommandCreate{
+		Name:             k.String(),
+		Description:      fmt.Sprintf("Overview of %s: stats, listeners and your plays", article(k)),
+		Options:          []discord.ApplicationCommandOption{nameOption(k)},
+		IntegrationTypes: installable,
+		Contexts:         everywhere,
+	}
 }
 
 func Commands() []discord.ApplicationCommandCreate {
+	topSubs := []discord.ApplicationCommandOption{}
+	for _, what := range []string{"artists", "albums", "tracks"} {
+		topSubs = append(topSubs, discord.ApplicationCommandOptionSubCommand{
+			Name: what, Description: "Most played " + what,
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionString{Name: "period", Description: "Time span (defaults to all time)", Choices: periodChoices()},
+				discord.ApplicationCommandOptionUser{Name: "user", Description: "Whose top list (defaults to you)"},
+			},
+		})
+	}
 	return []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{
-			Name:        "fm",
-			Description: "Show what you are currently listening to",
+			Name:        "whoknows",
+			Description: "Who in this server listens to an artist, album or track the most",
+			Options: itemSubcommands(func(k kind) string {
+				return fmt.Sprintf("Who in this server listens to %s the most", article(k))
+			}),
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
 		},
 		discord.SlashCommandCreate{
-			Name:        "recent",
-			Description: "Show your recently played tracks",
+			Name:        "globalwhoknows",
+			Description: "Who on ahorn listens to an artist, album or track the most",
+			Options: itemSubcommands(func(k kind) string {
+				return fmt.Sprintf("Who on ahorn listens to %s the most", article(k))
+			}),
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
+		overviewCommand(kindArtist),
+		overviewCommand(kindAlbum),
+		overviewCommand(kindTrack),
+		discord.SlashCommandCreate{
+			Name:             "profile",
+			Description:      "An FmTracker profile: totals, streaks, favourites and activity",
+			Options:          userOption("Whose profile (defaults to you)"),
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
 		},
 		discord.SlashCommandCreate{
-			Name:        "login",
-			Description: "Link your FmTracker account to Discord",
+			Name:             "top",
+			Description:      "Most played artists, albums or tracks",
+			Options:          topSubs,
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
 		},
 		discord.SlashCommandCreate{
-			Name:        "logout",
-			Description: "Unlink your FmTracker account from Discord",
+			Name:             "fm",
+			Description:      "Show what you or someone else is listening to",
+			Options:          userOption("Whose listening to show (defaults to you)"),
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
+		discord.SlashCommandCreate{
+			Name:             "recent",
+			Description:      "Browse recently played tracks",
+			Options:          userOption("Whose plays to show (defaults to you)"),
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
+		discord.SlashCommandCreate{
+			Name:             "login",
+			Description:      "Link your FmTracker account",
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
+		discord.SlashCommandCreate{
+			Name:             "logout",
+			Description:      "Unlink your FmTracker account and revoke ahorn's access",
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
 		},
 	}
 }
 
 func (b *Bot) Register(r *handler.Mux) {
+	r.Error(func(e *handler.InteractionEvent, err error) {
+		b.Log.Error("interaction failed", "type", e.Type(), "user", e.User().ID, "err", err)
+	})
+	r.Use(b.seeMembers)
 	r.SlashCommand("/fm", b.onFM)
 	r.SlashCommand("/recent", b.onRecent)
 	r.SlashCommand("/login", b.onLogin)
 	r.SlashCommand("/logout", b.onLogout)
-	r.Modal(loginModalID, b.onLoginSubmit)
+	// Routes match by prefix, so these take every subcommand.
+	r.SlashCommand("/whoknows", b.onWhoKnows(false))
+	r.SlashCommand("/globalwhoknows", b.onWhoKnows(true))
+	r.SlashCommand("/artist", b.onOverview(kindArtist))
+	r.SlashCommand("/album", b.onOverview(kindAlbum))
+	r.SlashCommand("/track", b.onOverview(kindTrack))
+	r.SlashCommand("/profile", b.onProfile)
+	r.SlashCommand("/top", b.onTop)
+	for _, path := range []string{"/whoknows", "/globalwhoknows", "/artist", "/album", "/track"} {
+		r.Autocomplete(path, b.onAutocomplete)
+	}
+	r.ButtonComponent("/recent/{owner}/{target}/{page}/{cursor}", b.onRecentPage)
+	r.ButtonComponent("/fmrecent/{target}", b.onFMRecent)
+	r.ButtonComponent("/wk/{scope}/{kind}/{id}", b.onWhoKnowsButton)
+	r.ButtonComponent("/ov/{kind}/{id}", b.onOverviewButton)
+	r.ButtonComponent("/top/{owner}/{target}/{kind}/{period}/{page}", b.onTopButton)
+	r.SelectMenuComponent("/topp/{owner}/{target}/{kind}", b.onTopPeriod)
 }
 
-func (b *Bot) onLogin(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
-	// shortcut: password modal until femme adds OAuth, then replace with the OAuth flow
-	return e.Respond(discord.InteractionResponseTypeModal, discord.NewModalCreate(
-		loginModalID, "FmTracker Login",
-		discord.NewLabel("Username", discord.NewShortTextInput(usernameInput).
-			WithPlaceholder("FmTracker username").WithMaxLength(32).WithRequired(true)),
-		discord.NewLabel("Password", discord.NewShortTextInput(passwordInput).
-			WithRequired(true)),
-	))
-}
-
-func (b *Bot) onLoginSubmit(e *handler.ModalEvent) error {
-	if err := e.Respond(discord.InteractionResponseTypeDeferredCreateMessage,
-		discord.MessageCreate{Flags: discord.MessageFlagEphemeral}); err != nil {
-		return err
-	}
-	username := strings.TrimSpace(e.Data.Text(usernameInput))
-	password := e.Data.Text(passwordInput)
-	if username == "" || password == "" {
-		return b.respondError(e, "Username and password are required.")
-	}
-
-	session, err := b.API.Login(e.Ctx, username, password)
-	if err != nil {
-		var apiErr *femme.APIError
-		if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
-			return b.respondError(e, "Wrong username or password.")
-		}
-		return b.respondError(e, "Could not log in to FmTracker. Try again later.")
-	}
-	err = b.Store.UpsertLink(e.Ctx, store.UpsertLinkParams{
-		DiscordUserID: e.User().ID.String(),
-		FmUsername:    session.User.Username,
-		SessionToken:  session.Token,
-		CreatedAt:     time.Now().Unix(),
-	})
-	if err != nil {
-		return b.respondError(e, "Logged in, but failed to save the link locally.")
-	}
-	return b.respondError(e, fmt.Sprintf("Linked to FmTracker account **%s**.", markdownEscaper.Replace(session.User.Username)))
-}
-
-func (b *Bot) onLogout(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
-	if err := e.Respond(discord.InteractionResponseTypeDeferredCreateMessage,
-		discord.MessageCreate{Flags: discord.MessageFlagEphemeral}); err != nil {
-		return err
-	}
-	userID := e.User().ID.String()
-	link, err := b.Store.GetLink(e.Ctx, userID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return b.respondError(e, "Your Discord account is not linked to FmTracker.")
-	}
-	if err != nil {
-		return b.respondError(e, "Failed to read the link from the database.")
-	}
-	// Revoke the FmTracker session, but unlink locally even if the API is unreachable.
-	_ = b.API.Logout(e.Ctx, link.SessionToken)
-	if err := b.Store.DeleteLink(e.Ctx, userID); err != nil {
-		return b.respondError(e, "Failed to remove the link from the database.")
-	}
-	return b.respondError(e, "Unlinked from FmTracker.")
-}
-
-func (b *Bot) linkedLink(ctx context.Context, userID string) (store.Link, error) {
-	link, err := b.Store.GetLink(ctx, userID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return link, errNotLinked
-	}
-	if err != nil {
-		return link, errors.New("Failed to read the link from the database.")
-	}
-	return link, nil
-}
-
-func (b *Bot) apiError(ctx context.Context, userID string, err error) error {
-	var apiErr *femme.APIError
-	if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
-		_ = b.Store.DeleteLink(ctx, userID)
-		return errExpired
-	}
-	return errBadSession
-}
-
-func (b *Bot) onFM(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
-	if err := e.Respond(discord.InteractionResponseTypeDeferredCreateMessage, nil); err != nil {
-		return err
-	}
-	userID := e.User().ID.String()
-	link, err := b.linkedLink(e.Ctx, userID)
-	if err != nil {
-		return b.respondError(e, err.Error())
-	}
-	profile, err := b.API.Profile(e.Ctx, link.SessionToken, link.FmUsername)
-	if err != nil {
-		return b.respondError(e, b.apiError(e.Ctx, userID, err).Error())
-	}
-	if profile.NowPlaying == nil {
-		_, err := e.UpdateInteractionResponse(discord.NewMessageUpdateV2(renderNotice("Not listening to anything right now.")))
-		return err
-	}
-
-	view := b.nowPlayingView(e.Ctx, profile)
-	msg := renderNowPlaying(view)
-	update := discord.NewMessageUpdateV2(msg.Components...)
-	update.Files = msg.Files
-	_, err = e.UpdateInteractionResponse(update)
-	return err
-}
-
-func (b *Bot) onRecent(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
-	if err := e.Respond(discord.InteractionResponseTypeDeferredCreateMessage, nil); err != nil {
-		return err
-	}
-	userID := e.User().ID.String()
-	link, err := b.linkedLink(e.Ctx, userID)
-	if err != nil {
-		return b.respondError(e, err.Error())
-	}
-
-	scrobbles, err := b.recentTracks(e.Ctx, link)
-	if err != nil {
-		return b.respondError(e, b.apiError(e.Ctx, userID, err).Error())
-	}
-	update := renderRecent(scrobbles)
-	_, err = e.UpdateInteractionResponse(update)
-	return err
-}
-
-func (b *Bot) recentTracks(ctx context.Context, link store.Link) ([]femme.Scrobble, error) {
-	var all []femme.Scrobble
-	size := 0
-	for before, page := "", 0; page < maxRecentPages; page++ {
-		result, err := b.API.History(ctx, link.SessionToken, link.FmUsername, before)
-		if err != nil {
-			return nil, err
-		}
-		for _, s := range result.Scrobbles {
-			lineSize := len(recentLine(s)) + 1
-			if size+lineSize > maxRecentText {
-				return all, nil
-			}
-			size += lineSize
-			all = append(all, s)
-		}
-		if result.Next == nil || *result.Next == "" {
-			return all, nil
-		}
-		before = *result.Next
-	}
-	return all, nil
-}
-
-type nowPlayingView struct {
-	Username   string
-	NowPlaying femme.NowPlaying
-	CoverExt   string
-	CoverData  []byte
-}
-
-func (b *Bot) nowPlayingView(ctx context.Context, profile femme.Profile) nowPlayingView {
-	np := *profile.NowPlaying
-	view := nowPlayingView{Username: profile.Username, NowPlaying: np}
-	kind, id := "artists", np.Artist.ID
-	if np.Album != nil {
-		kind, id = "albums", np.Album.ID
-	}
-	// Cover art is best-effort; the API serves an SVG placeholder when no cover exists.
-	ext, data, err := b.API.Art(ctx, kind, id)
-	if err == nil {
-		view.CoverExt, view.CoverData = ext, data
-	}
-	return view
-}
-
-func renderNotice(text string) discord.LayoutComponent {
-	return discord.NewContainer(discord.NewTextDisplay(text)).WithAccentColor(accentColor)
-}
-
-func renderNowPlaying(v nowPlayingView) discord.MessageCreate {
-	np := v.NowPlaying
-	trackLine := fmt.Sprintf("**%s**\n%s", markdownEscaper.Replace(np.Track.Title), markdownEscaper.Replace(np.Artist.Name))
-	if np.Album != nil {
-		trackLine += "\n" + markdownEscaper.Replace(np.Album.Title)
-	}
-	heading := discord.NewTextDisplay(fmt.Sprintf("### Now playing · %s", markdownEscaper.Replace(v.Username)))
-	body := discord.NewTextDisplay(trackLine)
-
-	var children []discord.ContainerSubComponent
-	if len(v.CoverData) > 0 {
-		name := "cover" + v.CoverExt
-		children = append(children, discord.NewSection(heading, body).WithAccessory(
-			discord.NewThumbnail("attachment://"+name).
-				WithDescription("Album cover").WithSize(discord.ThumbnailSizeMedium)))
-	} else {
-		children = append(children, heading, body)
-	}
-
-	msg := discord.NewMessageCreateV2(discord.NewContainer(children...).WithAccentColor(accentColor))
-	if len(v.CoverData) > 0 {
-		msg.Files = []*discord.File{discord.NewFile("cover"+v.CoverExt, "", bytes.NewReader(v.CoverData))}
-	}
-	return msg
-}
-
-func recentLine(s femme.Scrobble) string {
-	line := fmt.Sprintf("<t:%d:t> %s — %s", s.ListenedAt,
-		markdownEscaper.Replace(s.Artist.Name), markdownEscaper.Replace(s.Track.Title))
-	if s.Album != nil {
-		line += " · " + markdownEscaper.Replace(s.Album.Title)
-	}
-	return line
-}
-
-func renderRecent(scrobbles []femme.Scrobble) discord.MessageUpdate {
-	if len(scrobbles) == 0 {
-		return discord.NewMessageUpdateV2(renderNotice("No recent tracks yet."))
-	}
-	var lines []string
-	size := 0
-	for _, s := range scrobbles {
-		line := recentLine(s)
-		if size+len(line)+1 > maxRecentText {
-			break
-		}
-		size += len(line) + 1
-		lines = append(lines, line)
-	}
-	return discord.NewMessageUpdateV2(discord.NewContainer(
-		discord.NewTextDisplay("### Recent tracks"),
-		discord.NewTextDisplay(strings.Join(lines, "\n")),
-	).WithAccentColor(accentColor))
-}
-
-type responseEditor interface {
+// interaction is what command and component events have in common.
+type interaction interface {
+	User() discord.User
+	CreateMessage(discord.MessageCreate, ...rest.RequestOpt) error
+	DeferCreateMessage(bool, ...rest.RequestOpt) error
 	UpdateInteractionResponse(discord.MessageUpdate, ...rest.RequestOpt) (*discord.Message, error)
+	DeleteInteractionResponse(...rest.RequestOpt) error
+	CreateFollowupMessage(discord.MessageCreate, ...rest.RequestOpt) (*discord.Message, error)
 }
 
-func (b *Bot) respondError(e responseEditor, text string) error {
-	_, err := e.UpdateInteractionResponse(discord.NewMessageUpdate().WithContent(text))
+// failPublic replaces a deferred public response with a private error, so mistakes do not
+// clutter the channel.
+func failPublic(e interaction, v view) error {
+	if err := e.DeleteInteractionResponse(); err != nil {
+		_, err = e.UpdateInteractionResponse(v.update())
+		return err
+	}
+	_, err := e.CreateFollowupMessage(v.create(true))
 	return err
+}
+
+func edit(e interaction, v view) error {
+	_, err := e.UpdateInteractionResponse(v.update())
+	return err
+}
+
+var errNoLink = errors.New("not linked")
+
+func (b *Bot) link(ctx context.Context, userID snowflake.ID) (store.Link, error) {
+	link, err := b.Store.GetLink(ctx, userID.String())
+	if errors.Is(err, store.ErrNotFound) {
+		return link, errNoLink
+	}
+	return link, err
+}
+
+// reader is the client a read is made with, and the Discord user whose token it carries.
+type reader struct {
+	api   *fmtracker.Client
+	owner snowflake.ID
+	token string
+}
+
+// readerFor picks the token for viewing target's data: target's own token when viewing
+// yourself, so private profiles work; otherwise the viewer's, which femme does not rate limit
+// and which cannot see someone else's private profile. Without one, reads count against the
+// app's API key limit.
+func (b *Bot) readerFor(ctx context.Context, viewer snowflake.ID, target store.Link) reader {
+	token := ""
+	if target.DiscordUserID == viewer.String() {
+		token = target.AccessToken
+	} else if own, err := b.link(ctx, viewer); err == nil {
+		token = own.AccessToken
+	}
+	if token == "" {
+		return reader{api: b.API}
+	}
+	return reader{api: b.API.WithToken(token), owner: viewer, token: token}
+}
+
+// revoked reports whether femme no longer knows rd's token, and drops the link if so. femme reads
+// an unknown token as none, so a revoked one never fails a read: it only shows as the owner's
+// private profile going missing, which is when this is asked.
+func (b *Bot) revoked(ctx context.Context, rd reader) bool {
+	if rd.token == "" {
+		return false
+	}
+	if _, err := rd.api.Me(ctx); !errors.Is(err, fmtracker.ErrUnauthorized) {
+		return false
+	}
+	if err := b.Store.DeleteLinkWithToken(ctx, store.DeleteLinkWithTokenParams{
+		DiscordUserID: rd.owner.String(), AccessToken: rd.token,
+	}); err != nil {
+		b.Log.Error("drop revoked link", "user", rd.owner, "err", err)
+	}
+	return true
+}
+
+var revokedCard = notice(colorWarn, "FmTracker access was revoked", "Run `/login` to link your account again.", "")
+
+// apiFailure turns a femme error into a card.
+func (b *Bot) apiFailure(ctx context.Context, rd reader, target string, err error) view {
+	var apiErr *fmtracker.Error
+	switch {
+	case errors.Is(err, fmtracker.ErrNotFound):
+		if b.revoked(ctx, rd) {
+			return revokedCard
+		}
+		return errorCard("Profile not visible", fmt.Sprintf("**%s** is private or no longer exists on FmTracker.", md(target, 64)))
+	case errors.Is(err, fmtracker.ErrUnauthorized) && b.revoked(ctx, rd):
+		return revokedCard
+	case errors.Is(err, fmtracker.ErrRateLimited):
+		wait := 5 * time.Second
+		if errors.As(err, &apiErr) {
+			wait = max(apiErr.RetryAfter, wait)
+		}
+		return notice(colorWarn, "FmTracker is busy", fmt.Sprintf("Try again %s.", timestamp(time.Now().Add(wait).Unix(), "R")), "")
+	default:
+		b.Log.Warn("femme request failed", "err", err)
+		return errorCard("FmTracker is unreachable", "Try again in a moment.")
+	}
+}
+
+func notLinked(self bool, name string) view {
+	if self {
+		return notice(colorBrand, "Link FmTracker first", "Run `/login` to connect your FmTracker account.", "")
+	}
+	return notice(colorMuted, "Not linked", fmt.Sprintf("**%s** has not linked FmTracker yet.", md(name, 64)), "")
+}
+
+// targetLink resolves the optional user option. ok is false when a private error was sent.
+func (b *Bot) targetLink(ctx context.Context, e interaction, target discord.User) (store.Link, bool, error) {
+	self := target.ID == e.User().ID
+	if target.Bot {
+		return store.Link{}, false, e.CreateMessage(notice(colorMuted, "Bots don't scrobble", "Pick a person instead.", "").create(true))
+	}
+	link, err := b.link(ctx, target.ID)
+	if errors.Is(err, errNoLink) {
+		return link, false, e.CreateMessage(notLinked(self, target.EffectiveName()).create(true))
+	}
+	if err != nil {
+		b.Log.Error("read link", "user", target.ID, "err", err)
+		return link, false, e.CreateMessage(errorCard("Something went wrong", "Try again in a moment.").create(true))
+	}
+	return link, true, nil
 }

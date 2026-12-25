@@ -1,0 +1,131 @@
+package bot
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/handler"
+	"github.com/disgoorg/snowflake/v2"
+	fmtracker "github.com/fmtracker/libgo"
+)
+
+func (b *Bot) onFM(d discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
+	target := e.User()
+	if u, ok := d.OptUser("user"); ok {
+		target = u
+	}
+	link, ok, err := b.targetLink(e.Ctx, e, target)
+	if !ok {
+		return err
+	}
+	if err := e.DeferCreateMessage(false); err != nil {
+		return err
+	}
+	rd := b.readerFor(e.Ctx, e.User().ID, link)
+	profile, err := rd.api.Profile(e.Ctx, link.FmUsername)
+	if err != nil {
+		return failPublic(e, b.apiFailure(e.Ctx, rd, link.FmUsername, err))
+	}
+
+	np := playing{Username: profile.Username, Target: target.ID, InGuild: e.GuildID() != nil}
+	if p := profile.NowPlaying; p != nil {
+		np.Live, np.Track, np.Artist, np.Album, np.At, np.Client = true, p.Track.Title, p.Artist.Name, p.Album, p.StartedAt.Unix(), p.Client
+		np.TrackID, np.ArtistID = p.Track.ID, p.Artist.ID
+		np.Cover = b.cover(e.Ctx, p.Artist, p.Album)
+	} else {
+		// Nothing live: show the last play instead of an empty card.
+		history, err := rd.api.History(e.Ctx, link.FmUsername, fmtracker.HistoryOptions{Limit: 1})
+		if err != nil {
+			return failPublic(e, b.apiFailure(e.Ctx, rd, link.FmUsername, err))
+		}
+		if len(history.Scrobbles) > 0 {
+			s := history.Scrobbles[0]
+			np.Track, np.Artist, np.Album, np.At = s.Track.Title, s.Artist.Name, s.Album, s.ListenedAt.Unix()
+			np.TrackID, np.ArtistID = s.Track.ID, s.Artist.ID
+			np.Cover = b.cover(e.Ctx, s.Artist, s.Album)
+		}
+	}
+	if np.TrackID != 0 {
+		np.TrackPlays = b.userPlays(e.Ctx, link.DiscordUserID, item{Kind: kindTrack, ID: np.TrackID})
+	}
+	return edit(e, renderPlaying(np))
+}
+
+// playing is what /fm shows: the live track, or the last play when Live is false.
+type playing struct {
+	Username   string
+	Target     snowflake.ID
+	InGuild    bool
+	Live       bool
+	Track      string
+	TrackID    int64
+	Artist     string
+	ArtistID   int64
+	Album      *fmtracker.Titled
+	At         int64
+	Client     string
+	TrackPlays int64 // from the index, so up to a few minutes behind
+	Cover      *cover
+}
+
+func renderPlaying(p playing) view {
+	user := md(p.Username, 64)
+	buttons := []discord.InteractiveComponent{
+		discord.NewSecondaryButton("Recent plays", fmt.Sprintf("/fmrecent/%s", p.Target)).
+			WithEmoji(discord.ComponentEmoji{Name: "🕘"}),
+	}
+	if p.ArtistID != 0 {
+		scope := "g"
+		if p.InGuild {
+			scope = "s"
+		}
+		buttons = append(buttons, discord.NewSecondaryButton("Who knows", fmt.Sprintf("/wk/%s/artist/%d", scope, p.ArtistID)).
+			WithEmoji(discord.ComponentEmoji{Name: "👥"}))
+	}
+	recent := actionRow(buttons...)
+	if p.Track == "" {
+		return card(colorMuted,
+			discord.NewTextDisplay(fmt.Sprintf("-# %s\n### Nothing played yet\nPlays show up here once a player scrobbles to FmTracker.", user)))
+	}
+
+	accent := colorMuted
+	label := "-# " + user + " · last played"
+	if p.Live {
+		accent = colorBrand
+		label = "-# " + user + " · now playing"
+	}
+	if p.Cover != nil && p.Live {
+		accent = p.Cover.Color
+	}
+
+	byline := "by **" + md(p.Artist, 100) + "**"
+	if p.Album != nil {
+		byline += "\non *" + md(p.Album.Title, 100) + "*"
+	}
+	parts := section(p.Cover, label, "## "+md(p.Track, 120), byline)
+
+	meta := []string{}
+	if p.Live {
+		meta = append(meta, "started "+timestamp(p.At, "R"))
+	} else {
+		meta = append(meta, timestamp(p.At, "R"))
+	}
+	if p.Client != "" {
+		meta = append(meta, "via "+md(p.Client, 40))
+	}
+	if p.TrackPlays > 0 {
+		meta = append(meta, plural(p.TrackPlays, "play"))
+	}
+	parts = append(parts,
+		discord.NewSmallSeparator(),
+		discord.NewTextDisplay("-# "+strings.Join(meta, " · ")),
+		recent,
+	)
+
+	v := card(accent, parts...)
+	if p.Cover != nil {
+		v.Files = []*discord.File{p.Cover.file()}
+	}
+	return v
+}

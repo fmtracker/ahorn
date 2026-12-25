@@ -24,6 +24,8 @@
           default = pkgs.mkShell {
             packages = with pkgs; [
               go
+              postgresql_17 # initdb for scripts/with-postgres.sh, psql
+              sqlc
               gopls
               gotools
             ];

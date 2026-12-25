@@ -1,22 +1,122 @@
 # ahorn
 
-discord bot for fmtracker.
+discord bot for fmtracker. talks to femme through [libgo](https://github.com/fmtracker/libgo).
 
 ## Setup
 
+register ahorn as an app on femme once, with a signed-in session token. leave
+`redirect_uris` empty: the bot signs users in with the device flow.
+
 ```sh
-cp .env.example .env
-export DISCORD_TOKEN=...
+curl -X POST "$FEMME_API_URL/v1/me/apps" \
+  -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+  -d '{"name":"ahorn"}'
+```
+
+```sh
+cp .env.example .env    # then set DISCORD_TOKEN and FEMME_CLIENT_ID
+```
+
+put the returned `client_id` in `.env` as `FEMME_CLIENT_ID`.
+
+## Database
+
+PostgreSQL 13 or newer. ahorn migrates it on start and needs the `pg_trgm` extension, which the
+database owner may create. For development, `devenv up` starts PostgreSQL 17 on
+`127.0.0.1:5433` with the databases `ahorn` and `ahorn_test` (femme's own keeps 5432):
+
+```sh
+devenv up -d          # or without -d, in its own terminal
 go run .
+```
+
+If 5433 is taken, devenv quietly picks the next free port; `.env` still says 5433, so free
+the port or update the URLs.
+
+Tests use `AHORN_TEST_DATABASE_URL` and skip without it. Each test gets its own schema, so the
+devenv `ahorn_test` database works, as does a throwaway cluster:
+
+```sh
+go test ./...                                  # with AHORN_TEST_DATABASE_URL from .env
+scripts/with-postgres.sh go test ./...         # needs initdb on PATH
+sqlc generate                                  # after editing internal/store/queries.sql
 ```
 
 ## Docker
 
+`compose.yaml` runs ahorn with a PostgreSQL 17 of its own. Set `AHORN_DB_PASSWORD` in `.env`
+(URL-safe, e.g. `openssl rand -hex 24`), then:
+
 ```sh
-docker build -t ahorn .
-docker run -d --restart unless-stopped --env-file .env -e AHORN_DB_PATH=/data/ahorn.db -v ahorn-data:/data ahorn
+docker compose up -d --build
 ```
 
-The `ahorn-data` volume holds the sign-ins of the users in plain text, so keep it private and do not delete it.
-Inside a container, `127.0.0.1` is the container itself, so set `FEMME_API_URL` to an address that reaches femme
-from there.
+- Compose sets the database URL itself and overrides `.env`'s `127.0.0.1` addresses:
+  `FEMME_API_URL` becomes `AHORN_DOCKER_FEMME_URL`, by default
+  `http://host.docker.internal:5882`. femme must listen beyond `127.0.0.1` for that to reach it.
+- The sign-in pages are published on `127.0.0.1:5883` of the host. Behind a reverse proxy, add
+  `AHORN_WEB_TRUST_PROXY=1`, or every visitor looks like the proxy to femme's login limits.
+- The `db` volume holds the users' FmTracker tokens in plain text: keep it private and back it up.
+
+With a PostgreSQL elsewhere, the image runs on its own:
+
+```sh
+docker build -t ahorn .
+docker run -d --restart unless-stopped --env-file .env \
+  -e AHORN_DATABASE_URL=postgres://ahorn:PASSWORD@db.example:5432/ahorn \
+  -e FEMME_API_URL=http://femme.example:5882 ahorn
+```
+
+## Sign-in pages
+
+with `AHORN_WEB_LISTEN` set, ahorn serves the consent pages femme sends browsers to:
+`/oauth/device` (device codes, what `/login` uses) and `/oauth/authorize` (code flow for
+other apps). point femme at it:
+
+```sh
+FEMME_WEB_URL=http://127.0.0.1:5883   # no trailing slash
+```
+
+users sign in with their femme password on these pages, so serve them over https in
+production (reverse proxy + `AHORN_WEB_TRUST_PROXY=1`). ahorn forwards the visitor's
+address as `X-Forwarded-For`; run femme with `FEMME_TRUST_PROXY=1` so login limits count
+per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is not served.
+
+## Commands
+
+- `/fm [user]` the current track, or the last one, with cover art and its play count.
+- `/recent [user]` plays in pages of 10.
+- `/whoknows artist|album|track [name]` who in the server plays it most, with your rank.
+- `/globalwhoknows artist|album|track [name]` the same over everyone linked to ahorn.
+- `/artist`, `/album`, `/track [name]` an overview: genres, year, length, your plays and server
+  rank, server and FmTracker listeners, the server's top 3, and for artists their top tracks
+  and albums.
+- `/profile [user]` totals, listening time, streaks, all-time favourites, 12 weeks of activity
+  and shared taste with you.
+- `/top artists|albums|tracks [period] [user]` paged, with a period menu.
+- `/login` links an account through femme's OAuth device flow (scope `read:private`).
+- `/logout` revokes the token and unlinks.
+
+`name` autocompletes from what you and others have played; empty means what you're playing.
+Buttons open private views; page buttons only work for whoever ran the command. Private femme
+profiles never show up in anyone else's lists.
+
+## Who Knows index
+
+femme has no "plays of user X for artist Y", so ahorn indexes every linked user: a full rebuild
+from their exact all-time top lists (2000 artists, 2000 albums, 3000 tracks) once a day, new
+plays from their history every 15 minutes, and your own counts before any command that shows
+them. "In this server" means members ahorn has seen use a command there (it runs without the
+privileged members intent); members unseen for a week are checked with Discord and forgotten
+once they've left.
+
+## Scaling
+
+- interactions run concurrently; no gateway intents and no caches.
+- shards are auto-scaled. to split them across processes set `DISCORD_SHARD_COUNT`
+  and `DISCORD_SHARD_IDS` per process, on any number of hosts sharing one PostgreSQL.
+  migrations wait for each other on an advisory lock.
+- reads with a linked token are not rate limited by femme. reads without one use the
+  `client_id` API key limit, per bot IP.
+- every process runs the indexer unless `AHORN_INDEXER=0`. running it in several is safe
+  (rebuilds are idempotent, updates compare-and-swap a cursor), only redundant.

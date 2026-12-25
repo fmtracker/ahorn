@@ -1,0 +1,44 @@
+# ahorn with its own PostgreSQL: `docker compose up -d --build`.
+# Settings come from .env (see .env.example); the database URL and listen address below override
+# the development values there.
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ahorn
+      POSTGRES_DB: ahorn
+      POSTGRES_PASSWORD: ${AHORN_DB_PASSWORD:?set AHORN_DB_PASSWORD in .env}
+      # A UTF-8 locale, so pg_trgm indexes non-ASCII names too. The builtin provider needs no OS
+      # locales, which the alpine image lacks.
+      POSTGRES_INITDB_ARGS: --locale-provider=builtin --locale=C.UTF-8 --encoding=UTF8
+    volumes:
+      # Holds the users' FmTracker tokens: keep it private.
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "ahorn", "-d", "ahorn"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  ahorn:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      AHORN_DATABASE_URL: postgres://ahorn:${AHORN_DB_PASSWORD}@db:5432/ahorn?sslmode=disable
+      # 127.0.0.1 inside the container is the container itself.
+      FEMME_API_URL: ${AHORN_DOCKER_FEMME_URL:-http://host.docker.internal:5882}
+      # The sign-in pages femme's FEMME_WEB_URL points at, published on the host's loopback only;
+      # put a TLS reverse proxy in front of them.
+      AHORN_WEB_LISTEN: ":5883"
+    ports:
+      - "127.0.0.1:5883:5883"
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  db:
