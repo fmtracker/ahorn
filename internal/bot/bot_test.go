@@ -63,7 +63,7 @@ func redPNG(t *testing.T) []byte {
 func TestCommandsAndRoutes(t *testing.T) {
 	b := newTestBot(t, context.Background(), "http://unused")
 	b.Register(handler.New())
-	body := rendered(t, Commands())
+	body := rendered(t, Commands(true))
 	for _, want := range []string{`"name":"fm"`, `"name":"recent"`, `"name":"login"`, `"name":"logout"`, `"type":6`, `"integration_types":[0,1]`, `"contexts":[0,1,2]`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("commands missing %s", want)

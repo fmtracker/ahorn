@@ -137,6 +137,17 @@ func (q *Queries) CountIndexed(ctx context.Context, discordUserID string) ([]Cou
 	return items, nil
 }
 
+const countUserGuilds = `-- name: CountUserGuilds :one
+SELECT count(*) FROM guild_users WHERE discord_user_id = $1
+`
+
+func (q *Queries) CountUserGuilds(ctx context.Context, discordUserID string) (int64, error) {
+	row := q.db.QueryRow(ctx, countUserGuilds, discordUserID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteGuildUser = `-- name: DeleteGuildUser :exec
 DELETE FROM guild_users WHERE guild_id = $1 AND discord_user_id = $2
 `
@@ -220,6 +231,66 @@ func (q *Queries) FindItemByName(ctx context.Context, arg FindItemByNameParams) 
 	return i, err
 }
 
+const findLinksByUsername = `-- name: FindLinksByUsername :many
+SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total FROM links WHERE lower(fm_username) = lower($1::text) ORDER BY created_at DESC LIMIT 25
+`
+
+func (q *Queries) FindLinksByUsername(ctx context.Context, username string) ([]Link, error) {
+	rows, err := q.db.Query(ctx, findLinksByUsername, username)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Link
+	for rows.Next() {
+		var i Link
+		if err := rows.Scan(
+			&i.DiscordUserID,
+			&i.FmUsername,
+			&i.AccessToken,
+			&i.Scope,
+			&i.CreatedAt,
+			&i.IsPrivate,
+			&i.IndexedAt,
+			&i.UpdatedAt,
+			&i.CursorAt,
+			&i.CursorID,
+			&i.PlayTotal,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const forgetGuild = `-- name: ForgetGuild :execrows
+DELETE FROM guild_users WHERE guild_id = $1
+`
+
+func (q *Queries) ForgetGuild(ctx context.Context, guildID string) (int64, error) {
+	result, err := q.db.Exec(ctx, forgetGuild, guildID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const forgetUserGuilds = `-- name: ForgetUserGuilds :execrows
+DELETE FROM guild_users WHERE discord_user_id = $1
+`
+
+func (q *Queries) ForgetUserGuilds(ctx context.Context, discordUserID string) (int64, error) {
+	result, err := q.db.Exec(ctx, forgetUserGuilds, discordUserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getItem = `-- name: GetItem :one
 SELECT kind, id, name, artist, name_key, artist_key FROM items WHERE kind = $1 AND id = $2
 `
@@ -262,6 +333,66 @@ func (q *Queries) GetLink(ctx context.Context, discordUserID string) (Link, erro
 		&i.CursorAt,
 		&i.CursorID,
 		&i.PlayTotal,
+	)
+	return i, err
+}
+
+const guildStats = `-- name: GuildStats :one
+SELECT count(DISTINCT guild_id) AS guilds, count(*) AS memberships FROM guild_users
+`
+
+type GuildStatsRow struct {
+	Guilds      int64
+	Memberships int64
+}
+
+func (q *Queries) GuildStats(ctx context.Context) (GuildStatsRow, error) {
+	row := q.db.QueryRow(ctx, guildStats)
+	var i GuildStatsRow
+	err := row.Scan(&i.Guilds, &i.Memberships)
+	return i, err
+}
+
+const linkStats = `-- name: LinkStats :one
+
+SELECT count(*) AS links,
+    count(*) FILTER (WHERE indexed_at = 0) AS never_indexed,
+    count(*) FILTER (WHERE indexed_at > 0 AND indexed_at < $1) AS due_full,
+    count(*) FILTER (WHERE indexed_at > 0 AND updated_at < $2) AS due_update,
+    count(*) FILTER (WHERE is_private) AS private,
+    coalesce(min(indexed_at) FILTER (WHERE indexed_at > 0), 0)::bigint AS oldest_index,
+    coalesce(sum(play_total), 0)::bigint AS plays
+FROM links
+`
+
+type LinkStatsParams struct {
+	FullBefore   int64
+	UpdateBefore int64
+}
+
+type LinkStatsRow struct {
+	Links        int64
+	NeverIndexed int64
+	DueFull      int64
+	DueUpdate    int64
+	Private      int64
+	OldestIndex  int64
+	Plays        int64
+}
+
+// Operations: /bot-stats and the /dev panel.
+// Links by index state. due_full counts indexed links whose daily rebuild is due.
+func (q *Queries) LinkStats(ctx context.Context, arg LinkStatsParams) (LinkStatsRow, error) {
+	row := q.db.QueryRow(ctx, linkStats, arg.FullBefore, arg.UpdateBefore)
+	var i LinkStatsRow
+	err := row.Scan(
+		&i.Links,
+		&i.NeverIndexed,
+		&i.DueFull,
+		&i.DueUpdate,
+		&i.Private,
+		&i.OldestIndex,
+		&i.Plays,
 	)
 	return i, err
 }
@@ -351,6 +482,47 @@ func (q *Queries) LinksDueUpdate(ctx context.Context, arg LinksDueUpdateParams) 
 	return items, nil
 }
 
+const listLinks = `-- name: ListLinks :many
+SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total FROM links ORDER BY created_at DESC, discord_user_id LIMIT $2 OFFSET $1
+`
+
+type ListLinksParams struct {
+	Off int32
+	Lim int32
+}
+
+func (q *Queries) ListLinks(ctx context.Context, arg ListLinksParams) ([]Link, error) {
+	rows, err := q.db.Query(ctx, listLinks, arg.Off, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Link
+	for rows.Next() {
+		var i Link
+		if err := rows.Scan(
+			&i.DiscordUserID,
+			&i.FmUsername,
+			&i.AccessToken,
+			&i.Scope,
+			&i.CreatedAt,
+			&i.IsPrivate,
+			&i.IndexedAt,
+			&i.UpdatedAt,
+			&i.CursorAt,
+			&i.CursorID,
+			&i.PlayTotal,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listenerStats = `-- name: ListenerStats :one
 SELECT count(*) AS listeners, coalesce(sum(p.plays), 0)::bigint AS plays
 FROM plays p
@@ -384,6 +556,67 @@ func (q *Queries) ListenerStats(ctx context.Context, arg ListenerStatsParams) (L
 	var i ListenerStatsRow
 	err := row.Scan(&i.Listeners, &i.Plays)
 	return i, err
+}
+
+const pruneGuildUsers = `-- name: PruneGuildUsers :execrows
+DELETE FROM guild_users g WHERE NOT EXISTS (SELECT 1 FROM links l WHERE l.discord_user_id = g.discord_user_id)
+`
+
+// Sightings of people with no link; they are recorded again when they next use ahorn there.
+func (q *Queries) PruneGuildUsers(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, pruneGuildUsers)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const pruneItems = `-- name: PruneItems :execrows
+DELETE FROM items i WHERE NOT EXISTS (SELECT 1 FROM plays p WHERE p.kind = i.kind AND p.item_id = i.id)
+`
+
+// Names nobody's index counts anymore.
+func (q *Queries) PruneItems(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, pruneItems)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const queueRebuild = `-- name: QueueRebuild :execrows
+UPDATE links SET indexed_at = 1 WHERE discord_user_id = $1 AND indexed_at > 0
+`
+
+// Makes an indexed link due for a full rebuild while it stays usable; see 0003_rebuild_uncapped.sql.
+func (q *Queries) QueueRebuild(ctx context.Context, discordUserID string) (int64, error) {
+	result, err := q.db.Exec(ctx, queueRebuild, discordUserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const queueRebuildAll = `-- name: QueueRebuildAll :execrows
+UPDATE links SET indexed_at = 1 WHERE indexed_at > 0
+`
+
+func (q *Queries) QueueRebuildAll(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, queueRebuildAll)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const resetLinkIndex = `-- name: ResetLinkIndex :exec
+UPDATE links SET indexed_at = 0, updated_at = 0, cursor_at = 0, cursor_id = 0, play_total = 0 WHERE discord_user_id = $1
+`
+
+// With DeletePlays: the link counts as never indexed, so the next command waits for a first index.
+func (q *Queries) ResetLinkIndex(ctx context.Context, discordUserID string) error {
+	_, err := q.db.Exec(ctx, resetLinkIndex, discordUserID)
+	return err
 }
 
 const searchItems = `-- name: SearchItems :many
@@ -608,6 +841,37 @@ func (q *Queries) TopByArtist(ctx context.Context, arg TopByArtistParams) ([]Top
 	return items, nil
 }
 
+const topGuilds = `-- name: TopGuilds :many
+SELECT guild_id, count(*) AS members, max(seen_at)::bigint AS last_seen FROM guild_users
+GROUP BY guild_id ORDER BY members DESC, guild_id LIMIT $1
+`
+
+type TopGuildsRow struct {
+	GuildID  string
+	Members  int64
+	LastSeen int64
+}
+
+func (q *Queries) TopGuilds(ctx context.Context, lim int32) ([]TopGuildsRow, error) {
+	rows, err := q.db.Query(ctx, topGuilds, lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []TopGuildsRow
+	for rows.Next() {
+		var i TopGuildsRow
+		if err := rows.Scan(&i.GuildID, &i.Members, &i.LastSeen); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const touchUpdated = `-- name: TouchUpdated :exec
 UPDATE links SET updated_at = $2 WHERE discord_user_id = $1
 `
@@ -685,6 +949,42 @@ func (q *Queries) UpsertLink(ctx context.Context, arg UpsertLinkParams) error {
 		arg.CreatedAt,
 	)
 	return err
+}
+
+const userGuilds = `-- name: UserGuilds :many
+SELECT guild_id, display_name, seen_at FROM guild_users WHERE discord_user_id = $1
+ORDER BY seen_at DESC, guild_id LIMIT $2
+`
+
+type UserGuildsParams struct {
+	DiscordUserID string
+	Lim           int32
+}
+
+type UserGuildsRow struct {
+	GuildID     string
+	DisplayName string
+	SeenAt      int64
+}
+
+func (q *Queries) UserGuilds(ctx context.Context, arg UserGuildsParams) ([]UserGuildsRow, error) {
+	rows, err := q.db.Query(ctx, userGuilds, arg.DiscordUserID, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UserGuildsRow
+	for rows.Next() {
+		var i UserGuildsRow
+		if err := rows.Scan(&i.GuildID, &i.DisplayName, &i.SeenAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const userPlays = `-- name: UserPlays :one

@@ -94,7 +94,14 @@ func (b *Bot) RunIndexer(ctx context.Context) {
 
 func (b *Bot) indexDue(ctx context.Context) {
 	b.pruneSeen()
+	if b.ops.indexPaused.Load() {
+		return
+	}
 	now := time.Now()
+	defer func() {
+		b.ops.passTook.Store(int64(time.Since(now)))
+		b.ops.passEnded.Store(time.Now().UnixNano())
+	}()
 	full, err := b.Store.LinksDueFull(ctx, store.LinksDueFullParams{Before: now.Add(-fullEvery).Unix(), Lim: fullPerTick})
 	if err != nil {
 		b.Log.Error("list links to index", "err", err)
@@ -113,6 +120,7 @@ func (b *Bot) indexDue(ctx context.Context) {
 		jobs <- func() { b.logIndexErr(l, b.updateIndex(ctx, l)) }
 	}
 	close(jobs)
+	b.ops.indexJobs.Add(int64(len(full) + len(update)))
 	var wg sync.WaitGroup
 	for range indexWorkers {
 		wg.Go(func() {
@@ -126,6 +134,7 @@ func (b *Bot) indexDue(ctx context.Context) {
 
 func (b *Bot) logIndexErr(l store.Link, err error) {
 	if err != nil && !errors.Is(err, errBusy) && !errors.Is(err, context.Canceled) {
+		b.ops.indexFailed.Add(1)
 		b.Log.Warn("index user", "user", l.DiscordUserID, "err", err)
 	}
 }

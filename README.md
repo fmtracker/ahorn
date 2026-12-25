@@ -99,6 +99,15 @@ per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is
 - `/login` links an account through femme's OAuth device flow (scope `read:private`).
 - `/logout` revokes the token and unlinks.
 - `/update` re-reads all your plays now, such as after syncing or importing history.
+- `/bot-stats` health of ahorn, Discord, femme, the database, the index and caches, privately.
+  developers also see the host, database and femme addresses and error details.
+- `/dev [user]` the control panel, only registered when `AHORN_DEV_IDS` lists Discord user IDs
+  (`123,456`) and refused to anyone else. pages for users (inspect a link, rebuild, wipe or queue
+  its index, forget its servers, unlink), the indexer (run, pause, rebuild everyone), caches,
+  the database (analyze, prune), Discord (shards, installs, servers, re-sync commands), femme,
+  the runtime (GC, log level, shut down) and pending sign-ins, plus a maintenance mode that turns
+  everyone else away with a message. risky actions ask first and every action is logged. caches,
+  pause, maintenance and sign-ins are per process.
 
 `name` autocompletes from what you and others have played; empty means what you're playing.
 Buttons open private views; page buttons only work for whoever ran the command. Private femme

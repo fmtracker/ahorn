@@ -126,5 +126,15 @@ func (c *Cache[K, V]) Len() int {
 	return c.order.Len()
 }
 
+// Clear drops every entry and returns how many there were. Loads in flight still store theirs.
+func (c *Cache[K, V]) Clear() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := c.order.Len()
+	c.order.Init()
+	clear(c.items)
+	return n
+}
+
 // Stats are the hits and misses so far.
 func (c *Cache[K, V]) Stats() (hits, misses int64) { return c.hits.Load(), c.misses.Load() }

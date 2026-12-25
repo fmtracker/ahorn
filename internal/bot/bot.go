@@ -29,10 +29,20 @@ type Bot struct {
 	Store *store.Store
 	Log   *slog.Logger
 
-	ctx   context.Context
-	wg    sync.WaitGroup
-	art   *cache.Cache[string, *cover]
-	reads *cache.Cache[string, any] // femme answers; see reads.go
+	// Set by main before Register; all optional.
+	DevIDs        map[snowflake.ID]bool // who may use /dev: AHORN_DEV_IDS
+	LogLevel      *slog.LevelVar        // the level /dev changes
+	Shutdown      func()                // stops the process gracefully, from /dev
+	APIURL        string                // femme's address, for diagnostics
+	CommandGuilds []snowflake.ID        // where commands are registered; none is globally
+	IndexerOn     bool                  // this process runs RunIndexer
+
+	ops      *ops
+	clientID string // femme app, also its API key
+	ctx      context.Context
+	wg       sync.WaitGroup
+	art      *cache.Cache[string, *cover]
+	reads    *cache.Cache[string, any] // femme answers; see reads.go
 
 	mu     sync.Mutex
 	logins map[snowflake.ID]*pendingLogin
@@ -55,6 +65,8 @@ func New(ctx context.Context, api *fmtracker.Client, clientID string, st *store.
 		Store:      st,
 		Log:        log,
 		ctx:        ctx,
+		ops:        newOps(),
+		clientID:   clientID,
 		art:        cache.New[string, *cover](artCacheSize),
 		reads:      cache.New[string, any](readCacheSize),
 		logins:     make(map[snowflake.ID]*pendingLogin),
@@ -121,7 +133,9 @@ func overviewCommand(k kind) discord.SlashCommandCreate {
 	}
 }
 
-func Commands() []discord.ApplicationCommandCreate {
+// Commands are the slash commands; /dev only when dev is true, so it stays out of everyone's list
+// when no developer is configured.
+func Commands(dev bool) []discord.ApplicationCommandCreate {
 	topSubs := []discord.ApplicationCommandOption{}
 	for _, what := range []string{"artists", "albums", "tracks"} {
 		topSubs = append(topSubs, discord.ApplicationCommandOptionSubCommand{
@@ -132,7 +146,7 @@ func Commands() []discord.ApplicationCommandCreate {
 			},
 		})
 	}
-	return []discord.ApplicationCommandCreate{
+	cmds := []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{
 			Name:        "whoknows",
 			Description: "Who in this server listens to an artist, album or track the most",
@@ -201,14 +215,33 @@ func Commands() []discord.ApplicationCommandCreate {
 			IntegrationTypes: installable,
 			Contexts:         everywhere,
 		},
+		discord.SlashCommandCreate{
+			Name:             "bot-stats",
+			Description:      "How ahorn and the services behind it are doing",
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
 	}
+	if dev {
+		cmds = append(cmds, discord.SlashCommandCreate{
+			Name:        "dev",
+			Description: "ahorn's control panel, for its developers",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionUser{Name: "user", Description: "Open this user's page"},
+			},
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		})
+	}
+	return cmds
 }
 
 func (b *Bot) Register(r *handler.Mux) {
 	r.Error(func(e *handler.InteractionEvent, err error) {
+		b.ops.failures.Add(1)
 		b.Log.Error("interaction failed", "type", e.Type(), "user", e.User().ID, "err", err)
 	})
-	r.Use(b.seeMembers)
+	r.Use(b.seeMembers, b.observe)
 	r.SlashCommand("/fm", b.onFM)
 	r.SlashCommand("/recent", b.onRecent)
 	r.SlashCommand("/login", b.onLogin)
@@ -231,6 +264,9 @@ func (b *Bot) Register(r *handler.Mux) {
 	r.ButtonComponent("/ov/{kind}/{id}", b.onOverviewButton)
 	r.ButtonComponent("/top/{owner}/{target}/{kind}/{period}/{page}", b.onTopButton)
 	r.SelectMenuComponent("/topp/{owner}/{target}/{kind}", b.onTopPeriod)
+	r.SlashCommand("/bot-stats", b.onBotStats)
+	r.ButtonComponent("/botstats", b.onBotStatsRefresh)
+	b.registerDev(r)
 }
 
 // interaction is what command and component events have in common.

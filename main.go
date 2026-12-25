@@ -58,22 +58,42 @@ func serveWeb(stop context.CancelFunc, log *slog.Logger, addr string, site *web.
 }
 
 func main() {
-	log := newLogger()
+	log, level := newLogger()
 	slog.SetDefault(log)
-	if err := run(log); err != nil {
+	if err := run(log, level); err != nil {
 		log.Error("ahorn exited", "err", err)
 		os.Exit(1)
 	}
 }
 
-func newLogger() *slog.Logger {
-	level := slog.LevelInfo
-	_ = level.UnmarshalText([]byte(os.Getenv("AHORN_LOG_LEVEL")))
+// newLogger logs at AHORN_LOG_LEVEL; the returned level can be changed while running, from /dev.
+func newLogger() (*slog.Logger, *slog.LevelVar) {
+	level := new(slog.LevelVar)
+	var l slog.Level
+	if l.UnmarshalText([]byte(os.Getenv("AHORN_LOG_LEVEL"))) == nil {
+		level.Set(l)
+	}
 	opts := &slog.HandlerOptions{Level: level}
 	if os.Getenv("AHORN_LOG_FORMAT") == "json" {
-		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
+		return slog.New(slog.NewJSONHandler(os.Stderr, opts)), level
 	}
-	return slog.New(slog.NewTextHandler(os.Stderr, opts))
+	return slog.New(slog.NewTextHandler(os.Stderr, opts)), level
+}
+
+// devIDs reads AHORN_DEV_IDS, the Discord user IDs allowed to use /dev: "123,456".
+func devIDs() (map[snowflake.ID]bool, error) {
+	ids := map[snowflake.ID]bool{}
+	for part := range strings.SplitSeq(os.Getenv("AHORN_DEV_IDS"), ",") {
+		if part = strings.TrimSpace(part); part == "" {
+			continue
+		}
+		id, err := snowflake.Parse(part)
+		if err != nil || id == 0 {
+			return nil, fmt.Errorf("AHORN_DEV_IDS: %q is not a Discord user ID", part)
+		}
+		ids[id] = true
+	}
+	return ids, nil
 }
 
 func env(key, fallback string) string {
@@ -119,7 +139,7 @@ func shardOpts() ([]sharding.ConfigOpt, error) {
 	return append(opts, sharding.WithShardCount(n), sharding.WithShardIDs(shards...), sharding.WithAutoScaling(false)), nil
 }
 
-func run(log *slog.Logger) error {
+func run(log *slog.Logger, level *slog.LevelVar) error {
 	token := os.Getenv("DISCORD_TOKEN")
 	if token == "" {
 		return errors.New("DISCORD_TOKEN is required")
@@ -134,6 +154,10 @@ func run(log *slog.Logger) error {
 		return errors.New("AHORN_DATABASE_URL is required, such as postgres://ahorn@127.0.0.1:5433/ahorn (devenv up starts one)")
 	}
 	shards, err := shardOpts()
+	if err != nil {
+		return err
+	}
+	devs, err := devIDs()
 	if err != nil {
 		return err
 	}
@@ -159,7 +183,15 @@ func run(log *slog.Logger) error {
 		defer shutdown()
 	}
 
+	var guildIDs []snowflake.ID
+	if gid := snowflake.GetEnv("DISCORD_GUILD_ID"); gid != 0 {
+		guildIDs = append(guildIDs, gid)
+	}
+	indexer := os.Getenv("AHORN_INDEXER") != "0"
+
 	app := ahornbot.New(ctx, api, clientID, st, log)
+	app.DevIDs, app.LogLevel, app.Shutdown = devs, level, stop
+	app.APIURL, app.CommandGuilds, app.IndexerOn = apiURL, guildIDs, indexer
 	r := handler.New()
 	app.Register(r)
 
@@ -184,18 +216,14 @@ func run(log *slog.Logger) error {
 		client.Close(closeCtx)
 	}()
 
-	var guildIDs []snowflake.ID
-	if gid := snowflake.GetEnv("DISCORD_GUILD_ID"); gid != 0 {
-		guildIDs = append(guildIDs, gid)
-	}
-	if err := handler.SyncCommands(client, ahornbot.Commands(), guildIDs); err != nil {
+	if err := handler.SyncCommands(client, ahornbot.Commands(len(devs) > 0), guildIDs); err != nil {
 		return fmt.Errorf("sync commands: %w", err)
 	}
 
 	// The play index behind Who Knows. With several processes on one database, AHORN_INDEXER=0
 	// leaves the work to the others; running it in more than one is safe, only redundant.
 	indexed := make(chan struct{})
-	if os.Getenv("AHORN_INDEXER") != "0" {
+	if indexer {
 		go func() {
 			defer close(indexed)
 			app.RunIndexer(ctx)
@@ -204,7 +232,7 @@ func run(log *slog.Logger) error {
 		close(indexed)
 	}
 
-	log.Info("starting", "api", apiURL, "db", st.Describe())
+	log.Info("starting", "api", apiURL, "db", st.Describe(), "devs", len(devs))
 	if err := client.OpenShardManager(ctx); err != nil {
 		return fmt.Errorf("open shards: %w", err)
 	}

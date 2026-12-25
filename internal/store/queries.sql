@@ -174,3 +174,61 @@ DELETE FROM guild_users WHERE guild_id = $1 AND discord_user_id = $2;
 -- name: CountIndexed :many
 -- How many artists, albums and tracks a user's index holds.
 SELECT kind, count(*) AS items FROM plays WHERE discord_user_id = $1 GROUP BY kind ORDER BY kind;
+
+-- Operations: /bot-stats and the /dev panel.
+
+-- name: LinkStats :one
+-- Links by index state. due_full counts indexed links whose daily rebuild is due.
+SELECT count(*) AS links,
+    count(*) FILTER (WHERE indexed_at = 0) AS never_indexed,
+    count(*) FILTER (WHERE indexed_at > 0 AND indexed_at < sqlc.arg(full_before)) AS due_full,
+    count(*) FILTER (WHERE indexed_at > 0 AND updated_at < sqlc.arg(update_before)) AS due_update,
+    count(*) FILTER (WHERE is_private) AS private,
+    coalesce(min(indexed_at) FILTER (WHERE indexed_at > 0), 0)::bigint AS oldest_index,
+    coalesce(sum(play_total), 0)::bigint AS plays
+FROM links;
+
+-- name: ListLinks :many
+SELECT * FROM links ORDER BY created_at DESC, discord_user_id LIMIT sqlc.arg(lim) OFFSET sqlc.arg(off);
+
+-- name: FindLinksByUsername :many
+SELECT * FROM links WHERE lower(fm_username) = lower(sqlc.arg(username)::text) ORDER BY created_at DESC LIMIT 25;
+
+-- name: UserGuilds :many
+SELECT guild_id, display_name, seen_at FROM guild_users WHERE discord_user_id = sqlc.arg(discord_user_id)
+ORDER BY seen_at DESC, guild_id LIMIT sqlc.arg(lim);
+
+-- name: CountUserGuilds :one
+SELECT count(*) FROM guild_users WHERE discord_user_id = $1;
+
+-- name: QueueRebuild :execrows
+-- Makes an indexed link due for a full rebuild while it stays usable; see 0003_rebuild_uncapped.sql.
+UPDATE links SET indexed_at = 1 WHERE discord_user_id = $1 AND indexed_at > 0;
+
+-- name: QueueRebuildAll :execrows
+UPDATE links SET indexed_at = 1 WHERE indexed_at > 0;
+
+-- name: ResetLinkIndex :exec
+-- With DeletePlays: the link counts as never indexed, so the next command waits for a first index.
+UPDATE links SET indexed_at = 0, updated_at = 0, cursor_at = 0, cursor_id = 0, play_total = 0 WHERE discord_user_id = $1;
+
+-- name: ForgetUserGuilds :execrows
+DELETE FROM guild_users WHERE discord_user_id = $1;
+
+-- name: GuildStats :one
+SELECT count(DISTINCT guild_id) AS guilds, count(*) AS memberships FROM guild_users;
+
+-- name: TopGuilds :many
+SELECT guild_id, count(*) AS members, max(seen_at)::bigint AS last_seen FROM guild_users
+GROUP BY guild_id ORDER BY members DESC, guild_id LIMIT sqlc.arg(lim);
+
+-- name: ForgetGuild :execrows
+DELETE FROM guild_users WHERE guild_id = $1;
+
+-- name: PruneItems :execrows
+-- Names nobody's index counts anymore.
+DELETE FROM items i WHERE NOT EXISTS (SELECT 1 FROM plays p WHERE p.kind = i.kind AND p.item_id = i.id);
+
+-- name: PruneGuildUsers :execrows
+-- Sightings of people with no link; they are recorded again when they next use ahorn there.
+DELETE FROM guild_users g WHERE NOT EXISTS (SELECT 1 FROM links l WHERE l.discord_user_id = g.discord_user_id);

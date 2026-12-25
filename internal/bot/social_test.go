@@ -476,7 +476,7 @@ func TestFormatting(t *testing.T) {
 }
 
 func TestCommandsAreValid(t *testing.T) {
-	for _, c := range Commands() {
+	for _, c := range Commands(true) {
 		cmd := c.(discord.SlashCommandCreate)
 		if len(cmd.Description) > 100 || len(cmd.Name) > 32 {
 			t.Errorf("/%s: name or description too long", cmd.Name)

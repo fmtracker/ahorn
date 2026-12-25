@@ -20,7 +20,10 @@ import (
 // loginScope lets /fm and /recent show a user's own private profile. ahorn never scrobbles.
 const loginScope = fmtracker.ScopeReadPrivate
 
-type pendingLogin struct{ cancel func() }
+type pendingLogin struct {
+	cancel           func()
+	started, expires time.Time
+}
 
 var errLoginReplaced = errors.New("login replaced")
 
@@ -63,7 +66,8 @@ func (b *Bot) onLogin(_ discord.SlashCommandInteractionData, e *handler.CommandE
 func (b *Bot) startLogin(userID snowflake.ID, device *fmtracker.DeviceAuth, edit editFunc) {
 	base, cancelBase := context.WithCancelCause(b.ctx)
 	ctx, cancel := context.WithTimeout(base, time.Duration(device.ExpiresIn)*time.Second)
-	pending := &pendingLogin{cancel: func() { cancelBase(errLoginReplaced) }}
+	now := time.Now()
+	pending := &pendingLogin{cancel: func() { cancelBase(errLoginReplaced) }, started: now, expires: now.Add(time.Duration(device.ExpiresIn) * time.Second)}
 	b.mu.Lock()
 	if prev := b.logins[userID]; prev != nil {
 		prev.cancel()
