@@ -63,14 +63,8 @@ func (b *Bot) overview(ctx context.Context, a asker, k kind, query string) (view
 	if err != nil {
 		return b.resolveFailure(err), false
 	}
-	info, err := b.catalog(ctx, it)
-	if err != nil {
-		if errors.Is(err, fmtracker.ErrNotFound) {
-			return notice(colorMuted, "Nothing found", "FmTracker does not know that "+k.String()+".", ""), false
-		}
-		return b.resolveFailure(err), false
-	}
-	o := overviewView{Item: it, Info: info, Cover: b.itemCover(ctx, it, info)}
+	artwork := b.fetchArt(ctx, it) // while the index is read
+	o := overviewView{Item: it}
 	viewer := a.user.String()
 	if own, err := b.link(ctx, a.user); err == nil {
 		b.freshen(ctx, own)
@@ -97,6 +91,14 @@ func (b *Bot) overview(ctx context.Context, a asker, k kind, query string) (view
 	if k == kindArtist {
 		o.Tracks, o.Albums, o.Mine = b.artistTops(ctx, viewer, it.Name, o.Plays > 0)
 	}
+	art := artwork.wait()
+	if art.err != nil {
+		if errors.Is(art.err, fmtracker.ErrNotFound) {
+			return notice(colorMuted, "Nothing found", "FmTracker does not know that "+k.String()+".", ""), false
+		}
+		return b.resolveFailure(art.err), false
+	}
+	o.Info, o.Cover = art.info, art.cover
 	return renderOverview(o), true
 }
 

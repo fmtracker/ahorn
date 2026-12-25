@@ -2,13 +2,11 @@ package bot
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
 	"strconv"
-	"sync"
 	"time"
 
 	fmtracker "github.com/fmtracker/libgo"
@@ -16,65 +14,18 @@ import (
 )
 
 const (
-	artCacheSize  = 256
+	artCacheSize  = 256 // covers are up to a few hundred KB each
 	artCacheTTL   = time.Hour
 	missingArtTTL = 5 * time.Minute
 )
-
-// artCache keeps recent covers so popular albums are not fetched and decoded on every /fm.
-// Missing art (the API placeholder) is cached too, as a nil cover.
-type artCache struct {
-	mu    sync.Mutex
-	order *list.List
-	items map[string]*list.Element
-}
-
-type artEntry struct {
-	key     string
-	cover   *cover
-	expires time.Time
-}
-
-func newArtCache() *artCache {
-	return &artCache{order: list.New(), items: make(map[string]*list.Element)}
-}
-
-func (c *artCache) get(key string) (*cover, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	el, ok := c.items[key]
-	if !ok {
-		return nil, false
-	}
-	entry := el.Value.(*artEntry)
-	if time.Now().After(entry.expires) {
-		c.order.Remove(el)
-		delete(c.items, key)
-		return nil, false
-	}
-	c.order.MoveToFront(el)
-	return entry.cover, true
-}
-
-func (c *artCache) put(key string, cv *cover, ttl time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if el, ok := c.items[key]; ok {
-		c.order.Remove(el)
-	}
-	c.items[key] = c.order.PushFront(&artEntry{key: key, cover: cv, expires: time.Now().Add(ttl)})
-	for c.order.Len() > artCacheSize {
-		oldest := c.order.Back()
-		c.order.Remove(oldest)
-		delete(c.items, oldest.Value.(*artEntry).key)
-	}
-}
 
 // Discord shows these as thumbnails; femme's SVG placeholder it cannot.
 var artExt = map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 
 // cover is the album art, or the artist image when there is no album. Best effort: nil when
-// the API has none or cannot be reached.
+// the API has none or cannot be reached. Covers are cached, decoded colour included; missing art
+// is cached too, as nil, but only briefly: femme also draws its placeholder when its sources do
+// not answer.
 func (b *Bot) cover(ctx context.Context, artist fmtracker.Named, album *fmtracker.Titled) *cover {
 	key, alt := "artists/"+strconv.FormatInt(artist.ID, 10), artist.Name
 	fetch := func() (*fmtracker.Art, error) { return b.API.ArtistArt(ctx, artist.ID, fmtracker.ArtMedium) }
@@ -82,22 +33,21 @@ func (b *Bot) cover(ctx context.Context, artist fmtracker.Named, album *fmtracke
 		key, alt = "albums/"+strconv.FormatInt(album.ID, 10), album.Title+" by "+artist.Name
 		fetch = func() (*fmtracker.Art, error) { return b.API.AlbumArt(ctx, album.ID, fmtracker.ArtMedium) }
 	}
-	if cv, ok := b.art.get(key); ok {
-		return withAlt(cv, alt)
-	}
-	art, err := fetch()
+	cv, err := b.art.Do(key, func() (*cover, time.Duration, error) {
+		art, err := fetch()
+		if err != nil {
+			return nil, 0, err
+		}
+		ext, ok := artExt[art.ContentType]
+		if art.IsPlaceholder() || !ok {
+			return nil, missingArtTTL, nil
+		}
+		return &cover{Ext: ext, Data: art.Data, Color: accentColor(art.Data)}, artCacheTTL, nil
+	})
 	if err != nil {
 		b.Log.Debug("cover art unavailable", "art", key, "err", err)
 		return nil
 	}
-	ext, ok := artExt[art.ContentType]
-	if art.IsPlaceholder() || !ok {
-		// femme also draws a placeholder when its sources do not answer; ask again soon.
-		b.art.put(key, nil, missingArtTTL)
-		return nil
-	}
-	cv := &cover{Ext: ext, Data: art.Data, Color: accentColor(art.Data)}
-	b.art.put(key, cv, artCacheTTL)
 	return withAlt(cv, alt)
 }
 

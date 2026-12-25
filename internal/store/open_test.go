@@ -3,8 +3,11 @@ package store_test
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/elisiei/ahorn/internal/store"
 	"github.com/elisiei/ahorn/internal/store/storetest"
@@ -150,5 +153,53 @@ func TestConcurrentStartsMigrateOnce(t *testing.T) {
 	}
 	if _, err := stores[0].GetLink(ctx, "1"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUncappedRebuildMigration(t *testing.T) {
+	ctx := context.Background()
+	cfg := storetest.Config(t)
+	s, err := store.OpenConfig(ctx, cfg.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// A production database before 0003: one indexed link, one never indexed.
+	for _, id := range []string{"1", "2"} {
+		if err := s.UpsertLink(ctx, store.UpsertLinkParams{DiscordUserID: id, FmUsername: "u" + id, AccessToken: "t" + id, CreatedAt: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := int64(1798200000)
+	if _, err := s.SetIndexed(ctx, store.SetIndexedParams{IndexedAt: now, DiscordUserID: "1", AccessToken: "t1"}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile("migrations/0003_rebuild_uncapped.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.Connect(ctx, cfg.ConnString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, "SET search_path = "+cfg.ConnConfig.RuntimeParams["search_path"]+"; "+string(body)); err != nil {
+		t.Fatal(err)
+	}
+	due, err := s.LinksDueFull(ctx, store.LinksDueFullParams{Before: now - 86400, Lim: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, l := range due {
+		ids = append(ids, l.DiscordUserID)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("due for a rebuild = %v, want both", ids)
+	}
+	l1, _ := s.GetLink(ctx, "1")
+	l2, _ := s.GetLink(ctx, "2")
+	if l1.IndexedAt != 1 || l2.IndexedAt != 0 {
+		t.Fatalf("indexed_at = %d and %d; the indexed link must stay indexed, the other untouched", l1.IndexedAt, l2.IndexedAt)
 	}
 }

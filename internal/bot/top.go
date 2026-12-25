@@ -137,10 +137,23 @@ type topView struct {
 
 func (b *Bot) topPage(ctx context.Context, viewer, target snowflake.ID, link store.Link, k kind, p period, page int) (view, bool) {
 	rd := b.readerFor(ctx, viewer, link)
-	items, err := rd.api.Top(ctx, link.FmUsername, k.top(), fmtracker.TopOptions{
-		TimeRange: fmtracker.TimeRange{From: p.since(time.Now())},
-		Limit:     topPageSize + 1, // one more tells whether there is a next page
-		Offset:    (page - 1) * topPageSize,
+	// The play count keys the cached page, so paging and switching periods reuse answers until a
+	// play is added or removed.
+	profile, err := rd.api.Profile(ctx, link.FmUsername)
+	if err != nil {
+		return b.apiFailure(ctx, rd, link.FmUsername, err), false
+	}
+	ttl := windowTTL
+	if p.Days == 0 {
+		ttl = allTimeTTL
+	}
+	key := versionOf(rd, link, profile.Plays).key("top", k, p.Key, page)
+	items, err := cached(b, key, ttl, func() ([]fmtracker.TopItem, error) {
+		return rd.api.Top(ctx, link.FmUsername, k.top(), fmtracker.TopOptions{
+			TimeRange: fmtracker.TimeRange{From: p.since(time.Now())},
+			Limit:     topPageSize + 1, // one more tells whether there is a next page
+			Offset:    (page - 1) * topPageSize,
+		})
 	})
 	if err != nil {
 		return b.apiFailure(ctx, rd, link.FmUsername, err), false
@@ -163,8 +176,8 @@ func (b *Bot) topCover(ctx context.Context, k kind, first fmtracker.TopItem) *co
 	case kindAlbum:
 		return b.cover(ctx, fmtracker.Named{Name: first.Artist}, &fmtracker.Titled{ID: first.ID, Title: first.Name})
 	default:
-		if t, err := b.API.Track(ctx, first.ID); err == nil {
-			return b.cover(ctx, t.Artist, nil)
+		if info, err := b.catalog(ctx, item{Kind: kindTrack, ID: first.ID}); err == nil {
+			return b.cover(ctx, info.Artist, nil)
 		}
 		return nil
 	}

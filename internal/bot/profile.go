@@ -3,6 +3,7 @@ package bot
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image/color"
 	"strings"
@@ -56,32 +57,57 @@ type profileView struct {
 func (b *Bot) profile(ctx context.Context, viewer, target snowflake.ID, link store.Link) (view, bool) {
 	rd := b.readerFor(ctx, viewer, link)
 	user := link.FmUsername
+	// Live every time: it has what is playing and the play count that keys everything else.
 	profile, err := rd.api.Profile(ctx, user)
 	if err != nil {
 		return b.apiFailure(ctx, rd, user, err), false
 	}
 	p := profileView{Target: target, Profile: profile, Private: link.IsPrivate}
+	v := versionOf(rd, link, profile.Plays)
 
 	// The rest is extra detail: each part is left out when it fails.
 	now := time.Now()
+	today := now.UTC().Format(time.DateOnly)
 	var wg sync.WaitGroup
-	wg.Go(func() { p.All, _ = rd.api.Summary(ctx, user, fmtracker.TimeRange{}) })
-	wg.Go(func() { p.Week, _ = rd.api.Summary(ctx, user, fmtracker.TimeRange{From: now.AddDate(0, 0, -7)}) })
+	wg.Go(func() {
+		p.All, _ = cached(b, v.key("summary", "all"), allTimeTTL, func() (*fmtracker.Summary, error) {
+			return rd.api.Summary(ctx, user, fmtracker.TimeRange{})
+		})
+	})
+	wg.Go(func() {
+		p.Week, _ = cached(b, v.key("summary", "7d"), windowTTL, func() (*fmtracker.Summary, error) {
+			return rd.api.Summary(ctx, user, fmtracker.TimeRange{From: now.AddDate(0, 0, -7)})
+		})
+	})
 	first := func(k kind) *fmtracker.TopItem {
-		items, err := rd.api.Top(ctx, user, k.top(), fmtracker.TopOptions{Limit: 1})
-		if err != nil || len(items) == 0 {
-			return nil
-		}
-		return &items[0]
+		item, _ := cached(b, v.key("first", k), allTimeTTL, func() (*fmtracker.TopItem, error) {
+			items, err := rd.api.Top(ctx, user, k.top(), fmtracker.TopOptions{Limit: 1})
+			if err != nil || len(items) == 0 {
+				return nil, err
+			}
+			return &items[0], nil
+		})
+		return item
 	}
 	wg.Go(func() { p.TopArtist = first(kindArtist) })
 	wg.Go(func() { p.TopAlbum = first(kindAlbum) })
 	wg.Go(func() { p.TopTrack = first(kindTrack) })
-	wg.Go(func() { p.Activity = b.activity(ctx, rd.api, user, now) })
+	wg.Go(func() {
+		p.Activity, _ = cached(b, v.key("activity", today), windowTTL, func() (*chart.Activity, error) {
+			if a := b.activity(ctx, rd.api, user, now); a != nil {
+				return a, nil
+			}
+			return nil, errNoActivity // not kept: ask again next time
+		})
+	})
 	if viewer != target {
 		if own, err := b.link(ctx, viewer); err == nil {
 			wg.Go(func() {
-				if s, err := b.API.WithToken(own.AccessToken).Similarity(ctx, user); err == nil {
+				// Keyed by the target's plays; the viewer's own new plays move it within allTimeTTL.
+				s, err := cached(b, v.key("taste", viewer), allTimeTTL, func() (*fmtracker.Similarity, error) {
+					return b.API.WithToken(own.AccessToken).Similarity(ctx, user)
+				})
+				if err == nil {
 					p.SharedTaste = s.SharedTaste
 				}
 			})
@@ -91,20 +117,24 @@ func (b *Bot) profile(ctx context.Context, viewer, target snowflake.ID, link sto
 	if a := p.TopArtist; a != nil {
 		p.Cover = b.cover(ctx, fmtracker.Named{ID: a.ID, Name: a.Name}, nil)
 	}
-	if a := p.Activity; a != nil && hasPlays(a) {
+	if p.Activity != nil && hasPlays(p.Activity) {
 		accent := colorBrand
 		if p.Cover != nil {
 			accent = p.Cover.Color
 		}
-		a.Accent = color.RGBA{uint8(accent >> 16), uint8(accent >> 8), uint8(accent), 0xff}
-		png, err := chart.Render(*a)
+		p.Chart, err = cached(b, v.key("chart", today, accent), windowTTL, func() ([]byte, error) {
+			a := *p.Activity // the cached activity is shared: colour a copy
+			a.Accent = color.RGBA{uint8(accent >> 16), uint8(accent >> 8), uint8(accent), 0xff}
+			return chart.Render(a)
+		})
 		if err != nil {
 			b.Log.Warn("render activity chart", "err", err)
 		}
-		p.Chart = png
 	}
 	return renderProfile(p), true
 }
+
+var errNoActivity = errors.New("femme gave no activity")
 
 func hasPlays(a *chart.Activity) bool {
 	for _, n := range a.Weeks {

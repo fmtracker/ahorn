@@ -5,6 +5,7 @@ package chart
 
 import (
 	"bytes"
+	_ "embed"
 	"fmt"
 	"image"
 	"image/color"
@@ -15,8 +16,6 @@ import (
 	"time"
 
 	"golang.org/x/image/font"
-	"golang.org/x/image/font/gofont/gobold"
-	"golang.org/x/image/font/gofont/goregular"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
 	"golang.org/x/image/vector"
@@ -56,16 +55,30 @@ var (
 	textMain   = color.RGBA{0xec, 0xed, 0xf2, 0xff}
 	textDim    = color.RGBA{0x8f, 0x95, 0xa3, 0xff}
 
-	regular, bold *opentype.Font
+	medium, semibold, bold *opentype.Font
+)
+
+// Manrope, under the SIL Open Font License (fonts/OFL.txt), in the three weights the image uses:
+// medium for labels, semibold for small capitals, bold for titles and figures.
+var (
+	//go:embed fonts/Manrope-Medium.ttf
+	mediumTTF []byte
+	//go:embed fonts/Manrope-SemiBold.ttf
+	semiboldTTF []byte
+	//go:embed fonts/Manrope-Bold.ttf
+	boldTTF []byte
 )
 
 func init() {
-	var err error
-	if regular, err = opentype.Parse(goregular.TTF); err != nil {
-		panic(err)
-	}
-	if bold, err = opentype.Parse(gobold.TTF); err != nil {
-		panic(err)
+	for _, f := range []struct {
+		dst **opentype.Font
+		ttf []byte
+	}{{&medium, mediumTTF}, {&semibold, semiboldTTF}, {&bold, boldTTF}} {
+		font, err := opentype.Parse(f.ttf)
+		if err != nil {
+			panic(err)
+		}
+		*f.dst = font
 	}
 }
 
@@ -144,6 +157,16 @@ func (c *canvas) text(f *opentype.Font, size, x, y float64, col color.Color, a a
 	d.DrawString(s)
 }
 
+// caps draws small capitals spaced out by tracking, as they read cramped at their natural width.
+func (c *canvas) caps(f *opentype.Font, size, tracking, x, y float64, col color.Color, s string) {
+	face := c.face(f, size)
+	d := font.Drawer{Dst: c.img, Src: image.NewUniform(col), Face: face, Dot: fixed.P(int(x*scale), int(y*scale))}
+	for _, r := range s {
+		d.DrawString(string(r))
+		d.Dot.X += fixed.I(int(tracking * scale))
+	}
+}
+
 // Render draws the image as PNG.
 func Render(a Activity) ([]byte, error) {
 	c := &canvas{img: image.NewRGBA(image.Rect(0, 0, width*scale, height*scale)), faces: map[string]font.Face{}}
@@ -182,14 +205,14 @@ func drawWeeks(c *canvas, a Activity, accent color.RGBA) {
 		total += n
 	}
 	c.text(bold, 15, pad, pad+14, textMain, left, "Plays per week")
-	c.text(regular, 11.5, width-pad, pad+14, textDim, right, fmt.Sprintf("%s in %d weeks · UTC", thousands(total), len(a.Weeks)))
+	c.text(medium, 11.5, width-pad, pad+14, textDim, right, fmt.Sprintf("%s in %d weeks · UTC", thousands(total), len(a.Weeks)))
 
 	bars, top := Bars(a.Weeks)
 	_, step := axis(maxOf(a.Weeks))
 	for tick := 0; tick <= top; tick += step {
 		y := plotTop + plotH - float64(tick)/float64(top)*plotH
 		c.rect(plotL, y-0.5, width-pad-plotL, 1, 0, image.NewUniform(gridLine))
-		c.text(regular, 10, plotL-8, y+3.5, textDim, right, compact(tick))
+		c.text(medium, 10, plotL-8, y+3.5, textDim, right, compact(tick))
 	}
 
 	peak := 0
@@ -216,7 +239,7 @@ func drawWeeks(c *canvas, a Activity, accent color.RGBA) {
 			label = "now"
 		}
 		if (len(bars)-1-i)%2 == 0 {
-			c.text(regular, 10, b.X+b.W/2, plotTop+plotH+16, textDim, center, label)
+			c.text(medium, 10, b.X+b.W/2, plotTop+plotH+16, textDim, center, label)
 		}
 	}
 }
@@ -277,13 +300,13 @@ func drawHeatmap(c *canvas, a Activity, accent color.RGBA) {
 	quartiles := QuartilesOf(counts)
 
 	c.text(bold, 15, pad, heatTop-34, textMain, left, "Plays per day")
-	c.text(regular, 11.5, width-pad, heatTop-34, textDim, right, fmt.Sprintf("last %d weeks · UTC", HeatWeeks))
+	c.text(medium, 11.5, width-pad, heatTop-34, textDim, right, fmt.Sprintf("last %d weeks · UTC", HeatWeeks))
 
 	for _, row := range []struct {
 		i    int
 		name string
 	}{{0, "Mon"}, {2, "Wed"}, {4, "Fri"}} {
-		c.text(regular, 9.5, heatL-8, heatTop+float64(row.i*(cell+gap))+10, textDim, right, row.name)
+		c.text(medium, 9.5, heatL-8, heatTop+float64(row.i*(cell+gap))+10, textDim, right, row.name)
 	}
 	lastMonth, lastLabel := -1, -10
 	for col := range HeatWeeks {
@@ -292,7 +315,7 @@ func drawHeatmap(c *canvas, a Activity, accent color.RGBA) {
 		// A month is labelled at its first full week, and labels keep apart.
 		if m := int(weekStart.AddDate(0, 0, 6).Month()); m != lastMonth {
 			if col-lastLabel >= 3 {
-				c.text(regular, 9.5, x, heatTop-8, textDim, left, weekStart.AddDate(0, 0, 6).Format("Jan"))
+				c.text(medium, 9.5, x, heatTop-8, textDim, left, weekStart.AddDate(0, 0, 6).Format("Jan"))
 				lastLabel = col
 			}
 			lastMonth = m
@@ -314,7 +337,7 @@ func drawHeatmap(c *canvas, a Activity, accent color.RGBA) {
 	// Legend under the grid.
 	ly := float64(heatTop + 7*(cell+gap) + 8)
 	lx := float64(heatL + HeatWeeks*(cell+gap) - gap - 5*(cell+gap))
-	c.text(regular, 9.5, lx-6, ly+10, textDim, right, "less")
+	c.text(medium, 9.5, lx-6, ly+10, textDim, right, "less")
 	for i := range 5 {
 		col := emptyCell
 		if i > 0 {
@@ -322,14 +345,14 @@ func drawHeatmap(c *canvas, a Activity, accent color.RGBA) {
 		}
 		c.rect(lx+float64(i*(cell+gap)), ly, cell, cell, 3, image.NewUniform(col))
 	}
-	c.text(regular, 9.5, lx+5*(cell+gap)+3, ly+10, textDim, left, "more")
+	c.text(medium, 9.5, lx+5*(cell+gap)+3, ly+10, textDim, left, "more")
 
 	// Two figures beside the grid.
 	sx := float64(heatL + HeatWeeks*(cell+gap) + 16)
 	stat := func(y float64, label, value, detail string) {
-		c.text(bold, 8.5, sx, y, textDim, left, label)
+		c.caps(semibold, 8.5, 0.9, sx, y, textDim, label)
 		c.text(bold, 17, sx, y+21, textMain, left, value)
-		c.text(regular, 10, sx, y+36, textDim, left, detail)
+		c.text(medium, 10, sx, y+36, textDim, left, detail)
 	}
 	if busiest > 0 {
 		stat(heatTop+6, "BEST DAY", best.Format("Jan 2"), thousands(busiest)+" plays")

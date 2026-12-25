@@ -16,6 +16,7 @@ import (
 
 	fmtracker "github.com/fmtracker/libgo"
 
+	"github.com/elisiei/ahorn/internal/cache"
 	"github.com/elisiei/ahorn/internal/store"
 )
 
@@ -28,16 +29,17 @@ type Bot struct {
 	Store *store.Store
 	Log   *slog.Logger
 
-	ctx context.Context
-	wg  sync.WaitGroup
-	art *artCache
+	ctx   context.Context
+	wg    sync.WaitGroup
+	art   *cache.Cache[string, *cover]
+	reads *cache.Cache[string, any] // femme answers; see reads.go
 
 	mu     sync.Mutex
 	logins map[snowflake.ID]*pendingLogin
 
 	indexMu  sync.Mutex
-	indexing map[string]bool
-	kick     chan struct{} // wakes the indexer, such as after a login
+	indexing map[string]chan struct{} // closed when the user's index work ends
+	kick     chan struct{}            // wakes the indexer, such as after a login
 
 	seenMu     sync.Mutex
 	seen       map[sighting]time.Time
@@ -53,9 +55,10 @@ func New(ctx context.Context, api *fmtracker.Client, clientID string, st *store.
 		Store:      st,
 		Log:        log,
 		ctx:        ctx,
-		art:        newArtCache(),
+		art:        cache.New[string, *cover](artCacheSize),
+		reads:      cache.New[string, any](readCacheSize),
 		logins:     make(map[snowflake.ID]*pendingLogin),
-		indexing:   make(map[string]bool),
+		indexing:   make(map[string]chan struct{}),
 		kick:       make(chan struct{}, 1),
 		seen:       make(map[sighting]time.Time),
 		guildNames: make(map[snowflake.ID]guildName),

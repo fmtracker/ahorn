@@ -106,13 +106,26 @@ profiles never show up in anyone else's lists.
 ## Who Knows index
 
 femme has no "plays of user X for artist Y", so ahorn indexes every linked user: a full rebuild
-from their exact all-time top lists (2000 artists, 2000 albums, 3000 tracks) once a day, new
+from their exact all-time counts of every artist, album and track they have played (pages
+fetched four at a time; about 25 s for a 160k-play library) once a day, new
 plays from their history every 15 minutes, and your own counts before any command that shows
 them. History only shows plays newer than the last one counted, so each update also compares
 femme's play total with the index's: plays synced or imported with past dates, or deleted ones,
 trigger a full rebuild right away. `/update` rebuilds on demand. "In this server" means members ahorn has seen use a command there (it runs without the
 privileged members intent); members unseen for a week are checked with Discord and forgotten
 once they've left.
+
+## Caching
+
+femme's answers are kept in memory briefly. Anything about a user's plays is keyed by the play
+count femme reports live in the same command, so a new, synced or deleted play is never answered
+from before it; lifetimes (5 minutes for time windows and catalog totals, 10 for all-time figures)
+cover what the count cannot see. The owner's view of a private profile is cached apart from
+everyone else's. Concurrent commands asking the same thing share one request. Now playing and
+recent plays are always live. Each process has its own cache.
+
+Charts use [Manrope](https://github.com/googlefonts/manrope) (SIL Open Font License,
+`internal/chart/fonts/OFL.txt`).
 
 ## Scaling
 

@@ -39,32 +39,42 @@ func (k kind) top() fmtracker.TopKind {
 const (
 	fullEvery     = 24 * time.Hour
 	updateEvery   = 15 * time.Minute
-	freshFor      = time.Minute // a viewer's own counts are brought up to date when older
+	freshFor      = time.Minute      // a viewer's own counts are brought up to date when older
+	freshFirst    = 45 * time.Second // how long a command waits for a first index, large libraries included
+	freshUpdate   = 5 * time.Second
 	indexTick     = 30 * time.Second
 	indexWorkers  = 4
 	fullPerTick   = 4
 	updatePerTick = 100
 	topPage       = 200
-	historyPages  = 10 // further behind than this, a full rebuild is cheaper
+	topPageFetch  = 4      // concurrent top-list pages per rebuild
+	maxTopItems   = 200000 // per kind; only guards against paging without end
+	historyPages  = 10     // further behind than this, a full rebuild is cheaper
 )
-
-// How many entries of each top list a full rebuild keeps.
-var topCap = [...]int{kindArtist: 2000, kindAlbum: 2000, kindTrack: 3000}
 
 // claim marks a user as being indexed by this process; release when done. Two processes may still
 // index one user at once: rebuilds are idempotent and updates compare and swap the cursor.
 func (b *Bot) claim(userID string) (release func(), ok bool) {
 	b.indexMu.Lock()
 	defer b.indexMu.Unlock()
-	if b.indexing[userID] {
+	if _, busy := b.indexing[userID]; busy {
 		return nil, false
 	}
-	b.indexing[userID] = true
+	done := make(chan struct{})
+	b.indexing[userID] = done
 	return func() {
 		b.indexMu.Lock()
 		delete(b.indexing, userID)
 		b.indexMu.Unlock()
+		close(done)
 	}, true
+}
+
+// indexingDone is closed when the index work running for a user ends; nil when none is.
+func (b *Bot) indexingDone(userID string) <-chan struct{} {
+	b.indexMu.Lock()
+	defer b.indexMu.Unlock()
+	return b.indexing[userID]
 }
 
 // RunIndexer keeps the index current until ctx is done.
@@ -124,16 +134,26 @@ var errBusy = errors.New("already being indexed")
 
 // freshen brings a viewer's own counts up to date before they are shown, best effort.
 func (b *Bot) freshen(ctx context.Context, l store.Link) {
-	var err error
+	limit, work := freshUpdate, b.updateIndex
 	switch {
 	case l.IndexedAt == 0:
-		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		err = b.fullIndex(ctx, l)
-	case time.Since(time.Unix(l.UpdatedAt, 0)) > freshFor:
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		err = b.updateIndex(ctx, l)
+		limit, work = freshFirst, b.fullIndex
+	case time.Since(time.Unix(l.UpdatedAt, 0)) <= freshFor:
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	err := work(ctx, l)
+	if errors.Is(err, errBusy) {
+		// The indexer is on it already, such as right after /login: wait for it rather than
+		// answer without the viewer's plays.
+		if done := b.indexingDone(l.DiscordUserID); done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
+		}
+		return
 	}
 	b.logIndexErr(l, err)
 }
@@ -172,18 +192,9 @@ func (b *Bot) fullIndex(ctx context.Context, l store.Link) error {
 		cursorAt, cursorID = newest.Scrobbles[0].ListenedAt.Unix(), newest.Scrobbles[0].ID
 	}
 
-	lists := make([][]fmtracker.TopItem, len(topCap))
-	for k := range topCap {
-		for offset := 0; offset < topCap[k]; offset += topPage {
-			page, err := api.Top(ctx, me.Username, kind(k).top(), fmtracker.TopOptions{Limit: topPage, Offset: offset})
-			if err != nil {
-				return err
-			}
-			lists[k] = append(lists[k], page...)
-			if len(page) < topPage {
-				break
-			}
-		}
+	lists, err := b.allTop(ctx, api, me.Username)
+	if err != nil {
+		return err
 	}
 
 	var names []itemRow
@@ -390,4 +401,69 @@ func stale(l store.Link, femmeTotal int64, reached bool, fresh int) string {
 		return fmt.Sprintf("%d plays were deleted", l.PlayTotal-femmeTotal)
 	}
 	return ""
+}
+
+// allTop is every artist, album and track a user has played, with all-time counts. femme's summary
+// says how many there are, so the pages are fetched a few at a time in parallel; femme orders them
+// with a unique tiebreak, so offsets neither skip nor repeat entries. Without the summary it pages
+// until a short page.
+func (b *Bot) allTop(ctx context.Context, api *fmtracker.Client, user string) ([][]fmtracker.TopItem, error) {
+	kinds := []kind{kindArtist, kindAlbum, kindTrack}
+	counts := []int{-1, -1, -1}
+	if s, err := api.Summary(ctx, user, fmtracker.TimeRange{}); err == nil {
+		counts = []int{s.Artists, s.Albums, s.Tracks}
+	}
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	pages := make([][][]fmtracker.TopItem, len(kinds))
+	sem := make(chan struct{}, topPageFetch)
+	var wg sync.WaitGroup
+	fetch := func(k, page int) ([]fmtracker.TopItem, error) {
+		sem <- struct{}{}
+		defer func() { <-sem }()
+		items, err := api.Top(ctx, user, kinds[k].top(), fmtracker.TopOptions{Limit: topPage, Offset: page * topPage})
+		if err != nil {
+			cancel(err)
+		}
+		return items, err
+	}
+	for k := range kinds {
+		if counts[k] < 0 {
+			wg.Go(func() { // unknown size: one page after another
+				for page := 0; page*topPage < maxTopItems; page++ {
+					items, err := fetch(k, page)
+					if err != nil {
+						return
+					}
+					pages[k] = append(pages[k], items)
+					if len(items) < topPage {
+						return
+					}
+				}
+			})
+			continue
+		}
+		n := min(counts[k], maxTopItems)
+		pages[k] = make([][]fmtracker.TopItem, (n+topPage-1)/topPage)
+		for page := range pages[k] {
+			wg.Go(func() { pages[k][page], _ = fetch(k, page) })
+		}
+	}
+	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+
+	lists := make([][]fmtracker.TopItem, len(kinds))
+	for k := range kinds {
+		for _, items := range pages[k] {
+			lists[k] = append(lists[k], items...)
+		}
+		if counts[k] >= 0 && len(lists[k]) < min(counts[k], maxTopItems) {
+			// Plays changing while the pages were read; the next rebuild catches up.
+			b.Log.Warn("top list shorter than the summary", "user", user, "kind", kinds[k], "got", len(lists[k]), "want", counts[k])
+		}
+	}
+	return lists, nil
 }

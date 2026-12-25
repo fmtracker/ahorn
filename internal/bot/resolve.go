@@ -86,27 +86,17 @@ func (b *Bot) byID(ctx context.Context, k kind, id int64) (item, error) {
 	if !errors.Is(err, store.ErrNotFound) {
 		return item{}, err
 	}
-	notFound := &resolveError{"Nothing found", "FmTracker does not know that " + k.String() + "."}
-	switch k {
-	case kindArtist:
-		a, err := b.API.Artist(ctx, id)
-		if err != nil {
-			return item{}, catalogErr(err, notFound)
-		}
-		return item{Kind: k, ID: id, Name: a.Name, ArtistR: a.Named}, nil
-	case kindAlbum:
-		a, err := b.API.Album(ctx, id)
-		if err != nil {
-			return item{}, catalogErr(err, notFound)
-		}
-		return item{Kind: k, ID: id, Name: a.Title, Artist: a.Artist.Name, ArtistR: a.Artist}, nil
-	default:
-		t, err := b.API.Track(ctx, id)
-		if err != nil {
-			return item{}, catalogErr(err, notFound)
-		}
-		return item{Kind: k, ID: id, Name: t.Title, Artist: t.Artist.Name, ArtistR: t.Artist}, nil
+	// Nobody ahorn knows played it: femme's catalog names it, and the answer is cached for the
+	// overview or Who Knows that follows.
+	info, err := b.catalog(ctx, item{Kind: k, ID: id})
+	if err != nil {
+		return item{}, catalogErr(err, &resolveError{"Nothing found", "FmTracker does not know that " + k.String() + "."})
 	}
+	it := item{Kind: k, ID: id, Name: info.Name, ArtistR: info.Artist}
+	if k != kindArtist {
+		it.Artist = info.Artist.Name
+	}
+	return it, nil
 }
 
 func catalogErr(err error, notFound error) error {

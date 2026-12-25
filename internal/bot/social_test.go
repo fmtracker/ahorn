@@ -28,15 +28,24 @@ type fakeCatalog struct {
 	mu      sync.Mutex
 	users   map[string]*fakeUser // by token
 	revoked map[string]bool
+	calls   map[string]int // requests by path, with the bucket or kind they asked for
+}
+
+func (f *fakeCatalog) count(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[path]
 }
 
 type fakeUser struct {
-	name     string
-	private  bool
-	history  []fmtracker.Scrobble // newest first
-	top      map[string][]fmtracker.TopItem
-	total    int                       // what femme reports as the user's plays
-	activity map[string]map[string]int // bucket kind → key → plays
+	name      string
+	private   bool
+	history   []fmtracker.Scrobble // newest first
+	top       map[string][]fmtracker.TopItem
+	total     int                       // what femme reports as the user's plays
+	activity  map[string]map[string]int // bucket kind → key → plays
+	noSummary bool                      // femme cannot answer the summary
+	slowTop   time.Duration             // how long each top-list page takes
 }
 
 func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +59,25 @@ func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	q := r.URL.Query()
+	if f.calls == nil {
+		f.calls = map[string]int{}
+	}
+	f.calls[strings.TrimSuffix(r.URL.Path+"?"+q.Get("bucket"), "?")]++
+	// /v1/users/{name}/...: the user named, hidden like femme does when private and not the caller.
+	if len(parts) >= 3 && parts[1] == "users" {
+		var target *fakeUser
+		for _, cand := range f.users {
+			if cand.name == parts[2] {
+				target = cand
+			}
+		}
+		if target == nil || target.private && target != u {
+			w.WriteHeader(404)
+			_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"no such user"}}`))
+			return
+		}
+		u = target
+	}
 	switch {
 	case r.URL.Path == "/v1/me":
 		if u == nil {
@@ -60,6 +88,12 @@ func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		write(fmtracker.User{Username: u.name, IsPrivate: u.private})
 	case len(parts) == 3 && parts[1] == "users":
 		write(fmtracker.Profile{Username: u.name, Totals: fmtracker.Totals{Plays: u.total}})
+	case len(parts) == 5 && parts[3] == "stats" && parts[4] == "summary":
+		if u.noSummary {
+			w.WriteHeader(500)
+			return
+		}
+		write(fmtracker.Summary{Totals: fmtracker.Totals{Plays: u.total}, Artists: len(u.top["artists"]), Albums: len(u.top["albums"]), Tracks: len(u.top["tracks"])})
 	case len(parts) == 5 && parts[3] == "stats" && parts[4] == "activity":
 		var out []fmtracker.Bucket
 		for key, n := range u.activity[q.Get("bucket")] {
@@ -79,6 +113,11 @@ func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		write(page)
 	case len(parts) == 5 && parts[3] == "top":
+		if u.slowTop > 0 {
+			f.mu.Unlock()
+			time.Sleep(u.slowTop)
+			f.mu.Lock()
+		}
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		offset, _ := strconv.Atoi(q.Get("offset"))
 		list := u.top[parts[4]]
@@ -264,7 +303,7 @@ func TestWhoKnowsServerAndGlobal(t *testing.T) {
 	if bob < 0 || alice < 0 || bob > alice || strings.Contains(body, "CARA") || strings.Contains(body, "DAN") {
 		t.Fatalf("server list = %s", body)
 	}
-	for _, want := range []string{"Who knows in this server", "2 listeners · 130 plays", "👑 **BOB** · 80 plays", "On FmTracker: 300 listeners", `"custom_id":"/wk/g/artist/7"`, `"custom_id":"/ov/artist/7"`} {
+	for _, want := range []string{"Who knows in this server", "2 listeners · 130 plays", "👑 **BOB** · 80 plays", "All of FmTracker, on ahorn or not: 300 listeners", `"custom_id":"/wk/g/artist/7"`, `"custom_id":"/ov/artist/7"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("server list missing %q", want)
 		}
@@ -697,5 +736,68 @@ func TestProfileChartFromActivity(t *testing.T) {
 	}
 	if out := os.Getenv("CHART_OUT"); out != "" {
 		_ = os.WriteFile(out, chartPNG, 0o644)
+	}
+}
+
+func TestRebuildIndexesEveryItem(t *testing.T) {
+	ctx := context.Background()
+	for _, noSummary := range []bool{false, true} {
+		t.Run(fmt.Sprintf("summary unavailable %v", noSummary), func(t *testing.T) {
+			// More artists than a few pages, and a long tail of single plays like real libraries.
+			var artists, tracks []fmtracker.TopItem
+			for i := range 1234 {
+				artists = append(artists, fmtracker.TopItem{ID: int64(i + 1), Name: fmt.Sprintf("A%d", i), Totals: fmtracker.Totals{Plays: max(1, 2000-i*3)}})
+			}
+			for i := range 401 {
+				tracks = append(tracks, fmtracker.TopItem{ID: int64(i + 1), Name: fmt.Sprintf("T%d", i), Artist: "A0", Totals: fmtracker.Totals{Plays: 1}})
+			}
+			u := &fakeUser{name: "big", total: 9999, noSummary: noSummary, top: map[string][]fmtracker.TopItem{"artists": artists, "albums": nil, "tracks": tracks}}
+			srv := httptest.NewServer(&fakeCatalog{users: map[string]*fakeUser{"tok": u}, revoked: map[string]bool{}})
+			defer srv.Close()
+			b := newTestBot(t, ctx, srv.URL)
+			l := link(t, b, "1", "big", "tok")
+			if err := b.fullIndex(ctx, l); err != nil {
+				t.Fatal(err)
+			}
+			counts, err := b.Store.CountIndexed(ctx, "1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[int16]int64{}
+			for _, c := range counts {
+				got[c.Kind] = c.Items
+			}
+			if got[int16(kindArtist)] != 1234 || got[int16(kindTrack)] != 401 || got[int16(kindAlbum)] != 0 {
+				t.Fatalf("indexed = %v, want every artist and track", got)
+			}
+			// The last artist, with a single play, is in Who Knows.
+			if n := plays(t, b, "1", kindArtist, 1234); n != 1 {
+				t.Fatalf("long-tail artist plays = %d", n)
+			}
+		})
+	}
+}
+
+func TestCommandsWaitForAnIndexInProgress(t *testing.T) {
+	ctx := context.Background()
+	u := &fakeUser{name: "alice", total: 3, slowTop: 150 * time.Millisecond,
+		top: map[string][]fmtracker.TopItem{"artists": {{ID: 7, Name: "Architects", Totals: fmtracker.Totals{Plays: 3}}}}}
+	srv := httptest.NewServer(&fakeCatalog{users: map[string]*fakeUser{"tok": u}, revoked: map[string]bool{}})
+	defer srv.Close()
+	b := newTestBot(t, ctx, srv.URL)
+	l := link(t, b, "1", "alice", "tok")
+
+	// The indexer starts right after /login; a command comes in while it runs.
+	indexed := make(chan error, 1)
+	go func() { indexed <- b.fullIndex(ctx, l) }()
+	for b.indexingDone("1") == nil {
+		time.Sleep(time.Millisecond)
+	}
+	b.freshen(ctx, l)
+	if got := plays(t, b, "1", kindArtist, 7); got != 3 {
+		t.Fatalf("freshen returned before the running index finished: %d plays", got)
+	}
+	if err := <-indexed; err != nil {
+		t.Fatal(err)
 	}
 }

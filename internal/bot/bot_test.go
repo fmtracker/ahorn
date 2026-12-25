@@ -91,14 +91,6 @@ func TestAccentColorAndCache(t *testing.T) {
 	if accentColor([]byte("not an image")) != colorBrand {
 		t.Fatal("undecodable cover should fall back to brand color")
 	}
-
-	cache := newArtCache()
-	for i := range artCacheSize + 10 {
-		cache.put(string(rune('a'+i%26))+strings.Repeat("x", i), &cover{}, artCacheTTL)
-	}
-	if cache.order.Len() != artCacheSize || len(cache.items) != artCacheSize {
-		t.Fatalf("cache size = %d/%d", cache.order.Len(), len(cache.items))
-	}
 }
 
 func TestRenderPlaying(t *testing.T) {

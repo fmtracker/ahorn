@@ -66,6 +66,7 @@ func (b *Bot) onWhoKnowsButton(_ discord.ButtonInteractionData, e *handler.Compo
 
 // catalogInfo is femme's view of an item, over all its users.
 type catalogInfo struct {
+	Name             string // the artist's name, or the album's or track's title
 	Plays, Listeners int
 	Genres           []fmtracker.GenreVotes
 	Country          string
@@ -74,27 +75,31 @@ type catalogInfo struct {
 	Artist           fmtracker.Named
 }
 
+// catalog is femme's view of an item over all its users, cached for catalogTTL.
 func (b *Bot) catalog(ctx context.Context, it item) (catalogInfo, error) {
-	switch it.Kind {
-	case kindArtist:
-		a, err := b.API.Artist(ctx, it.ID)
-		if err != nil {
-			return catalogInfo{}, err
+	key := fmt.Sprintf("catalog/%s/%d", it.Kind, it.ID)
+	return cached(b, key, catalogTTL, func() (catalogInfo, error) {
+		switch it.Kind {
+		case kindArtist:
+			a, err := b.API.Artist(ctx, it.ID)
+			if err != nil {
+				return catalogInfo{}, err
+			}
+			return catalogInfo{Name: a.Name, Plays: a.Plays, Listeners: a.Listeners, Genres: a.Genres, Country: a.Country, Artist: a.Named}, nil
+		case kindAlbum:
+			a, err := b.API.Album(ctx, it.ID)
+			if err != nil {
+				return catalogInfo{}, err
+			}
+			return catalogInfo{Name: a.Title, Plays: a.Plays, Listeners: a.Listeners, Genres: a.Genres, Year: a.ReleaseYear, Artist: a.Artist}, nil
+		default:
+			t, err := b.API.Track(ctx, it.ID)
+			if err != nil {
+				return catalogInfo{}, err
+			}
+			return catalogInfo{Name: t.Title, Plays: t.Plays, Listeners: t.Listeners, Genres: t.Genres, Year: t.ReleaseYear, Duration: t.Duration.Duration, Artist: t.Artist}, nil
 		}
-		return catalogInfo{Plays: a.Plays, Listeners: a.Listeners, Genres: a.Genres, Country: a.Country, Artist: a.Named}, nil
-	case kindAlbum:
-		a, err := b.API.Album(ctx, it.ID)
-		if err != nil {
-			return catalogInfo{}, err
-		}
-		return catalogInfo{Plays: a.Plays, Listeners: a.Listeners, Genres: a.Genres, Year: a.ReleaseYear, Artist: a.Artist}, nil
-	default:
-		t, err := b.API.Track(ctx, it.ID)
-		if err != nil {
-			return catalogInfo{}, err
-		}
-		return catalogInfo{Plays: t.Plays, Listeners: t.Listeners, Genres: t.Genres, Year: t.ReleaseYear, Duration: t.Duration.Duration, Artist: t.Artist}, nil
-	}
+	})
 }
 
 // itemCover is the album cover for albums and tracks on one, else the artist's image.
@@ -184,6 +189,7 @@ func (b *Bot) whoKnows(ctx context.Context, a asker, k kind, query string, globa
 	if err != nil {
 		return b.resolveFailure(err), false
 	}
+	artwork := b.fetchArt(ctx, it) // while the index is read
 	if own, err := b.link(ctx, a.user); err == nil {
 		b.freshen(ctx, own)
 	}
@@ -222,9 +228,8 @@ func (b *Bot) whoKnows(ctx context.Context, a asker, k kind, query string, globa
 			w.ViewerRank = b.rank(ctx, it, w.ViewerPlays, guildID)
 		}
 	}
-	if info, err := b.catalog(ctx, it); err == nil {
-		w.Catalog = &info
-		w.Cover = b.itemCover(ctx, it, info)
+	if art := artwork.wait(); art.err == nil {
+		w.Catalog, w.Cover = &art.info, art.cover
 	}
 	return renderWhoKnows(w), true
 }
@@ -277,7 +282,7 @@ func renderWhoKnows(w whoKnowsView) view {
 
 	if c := w.Catalog; c != nil {
 		parts = append(parts, discord.NewSmallSeparator(),
-			discord.NewTextDisplay(fmt.Sprintf("-# On FmTracker: %s · %s", plural(c.Listeners, "listener"), plural(c.Plays, "play"))))
+			discord.NewTextDisplay(fmt.Sprintf("-# All of FmTracker, on ahorn or not: %s · %s", plural(c.Listeners, "listener"), plural(c.Plays, "play"))))
 	}
 
 	id := strconv.FormatInt(w.Item.ID, 10)
@@ -306,4 +311,28 @@ func actionRow(buttons ...discord.InteractiveComponent) discord.ActionRowCompone
 		subs[i] = btn.(discord.ActionRowSubComponent)
 	}
 	return discord.NewActionRow(subs...)
+}
+
+// art is an item's catalog entry and cover, fetched alongside other work: start it, then wait.
+type art struct {
+	done  chan struct{}
+	info  catalogInfo
+	cover *cover
+	err   error
+}
+
+func (b *Bot) fetchArt(ctx context.Context, it item) *art {
+	a := &art{done: make(chan struct{})}
+	go func() {
+		defer close(a.done)
+		if a.info, a.err = b.catalog(ctx, it); a.err == nil {
+			a.cover = b.itemCover(ctx, it, a.info)
+		}
+	}()
+	return a
+}
+
+func (a *art) wait() *art {
+	<-a.done
+	return a
 }
