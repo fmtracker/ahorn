@@ -332,29 +332,30 @@ func TestWhoKnowsServerAndGlobal(t *testing.T) {
 		t.Fatalf("who knows failed: %s", rendered(t, v.update()))
 	}
 	body := rendered(t, v.update())
-	bob, alice := strings.Index(body, "**BOB**"), strings.Index(body, "__**ALICE**__")
-	if bob < 0 || alice < 0 || bob > alice || strings.Contains(body, "CARA") || strings.Contains(body, "DAN") {
+	// In a server: the mention, then the FmTracker name; the viewer in bold.
+	bob, alice := strings.Index(body, "👑 <@2> bob · 80 plays"), strings.Index(body, "🥈 <@1> **alice** · 50 plays")
+	if bob < 0 || alice < 0 || strings.Contains(body, "cara") || strings.Contains(body, "<@3>") || strings.Contains(body, "<@4>") {
 		t.Fatalf("server list = %s", body)
 	}
-	for _, want := range []string{"Who knows in this server", "2 listeners · 130 plays", "👑 **BOB** · 80 plays", "All of FmTracker, on ahorn or not: 300 listeners", `"custom_id":"/wk/g/artist/7"`, `"custom_id":"/ov/artist/7"`} {
+	for _, want := range []string{"Who knows in this server", "2 listeners · 130 plays", "All of FmTracker, on ahorn or not: 300 listeners", `"custom_id":"/wk/g/artist/7"`, `"custom_id":"/ov/artist/7"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("server list missing %q", want)
 		}
 	}
 
 	// cara sees herself, private or not.
-	if body := rendered(t, mustView(t)(b.whoKnows(ctx, asker{user: 3, guild: &guild}, kindArtist, "id:7", false)).update()); !strings.Contains(body, "👑 __**CARA**__ · 99 plays") {
+	if body := rendered(t, mustView(t)(b.whoKnows(ctx, asker{user: 3, guild: &guild}, kindArtist, "id:7", false)).update()); !strings.Contains(body, "👑 <@3> **cara** · 99 plays") {
 		t.Fatalf("private viewer list = %s", body)
 	}
 
-	// Globally dan leads, and names are FmTracker usernames.
+	// Globally dan leads, and names are FmTracker usernames without mentions.
 	body = rendered(t, mustView(t)(b.whoKnows(ctx, asker{user: 1}, kindArtist, "architects", false)).update())
-	for _, want := range []string{"Who knows on ahorn", "👑 **dan** · 120 plays", "🥈 **bob**", "🥉 __**alice**__", "3 listeners"} {
+	for _, want := range []string{"Who knows on ahorn", "👑 dan · 120 plays", "🥈 bob", "🥉 **alice**", "3 listeners"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("global list missing %q in %s", want, body)
 		}
 	}
-	if strings.Contains(body, "cara") || strings.Contains(body, "/wk/s/") {
+	if strings.Contains(body, "cara") || strings.Contains(body, "/wk/s/") || strings.Contains(body, "<@") {
 		t.Errorf("global list outside a server shows cara or a server button: %s", body)
 	}
 }
@@ -382,7 +383,7 @@ func TestWhoKnowsViewerBelowTheList(t *testing.T) {
 	}
 	v := mustView(t)(b.whoKnows(ctx, asker{user: 1}, kindArtist, "id:7", true))
 	body := rendered(t, v.update())
-	if !strings.Contains(body, "`23` __**alice**__ · 50 plays") || strings.Count(body, " plays") < whoKnowsShown {
+	if !strings.Contains(body, "`23` **alice** · 50 plays") || strings.Count(body, " plays") < whoKnowsShown {
 		t.Fatalf("viewer row = %s", body)
 	}
 }
@@ -460,7 +461,7 @@ func TestOverviewProfileAndTopRendering(t *testing.T) {
 	b := socialBot(t)
 	guild := snowflake.ID(100)
 	body := rendered(t, mustView(t)(b.overview(ctx, asker{user: 1, guild: &guild}, kindArtist, "id:7")).update())
-	for _, want := range []string{"🎤 Artist", "## Architects", "🇫🇷", "djent · metalcore", "**You** · 50 plays · 2nd in the server", "300 listeners · 9,000 plays", "👑 BOB 80", "**Your top tracks**", "Seeing Red · 1 play", `"/wk/s/artist/7"`} {
+	for _, want := range []string{"🎤 Artist", "## Architects", "🇫🇷", "djent · metalcore", "**You** · 50 plays · 2nd in the server", "300 listeners · 9,000 plays", "👑 <@2> bob 80", "**Your top tracks**", "Seeing Red · 1 play", `"/wk/s/artist/7"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("overview missing %q in %s", want, body)
 		}

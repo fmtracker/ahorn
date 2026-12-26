@@ -41,6 +41,7 @@ func (b *Bot) onProfile(d discord.SlashCommandInteractionData, e *handler.Comman
 }
 
 type profileView struct {
+	Site        site
 	Target      snowflake.ID
 	Profile     *fmtracker.Profile
 	Private     bool
@@ -62,7 +63,7 @@ func (b *Bot) profile(ctx context.Context, viewer, target snowflake.ID, link sto
 	if err != nil {
 		return b.apiFailure(ctx, rd, user, err), false
 	}
-	p := profileView{Target: target, Profile: profile, Private: link.IsPrivate}
+	p := profileView{Site: b.site, Target: target, Profile: profile, Private: link.IsPrivate}
 	v := versionOf(rd, link, profile.Plays)
 
 	// The rest is extra detail: each part is left out when it fails.
@@ -193,12 +194,12 @@ func renderProfile(p profileView) view {
 	if p.Private {
 		sub += " · 🔒 private"
 	}
-	parts := section(p.Cover, "-# 👤 FmTracker profile", "## "+md(pr.Username, 40), sub)
+	parts := section(p.Cover, "-# 👤 FmTracker profile", "## "+p.Site.user(pr.Username, 40), sub)
 	parts = append(parts, discord.NewSmallSeparator())
 
 	var stats []string
 	if np := pr.NowPlaying; np != nil {
-		stats = append(stats, fmt.Sprintf("▶️ **%s** — %s", md(np.Track.Title, 60), md(np.Artist.Name, 40)))
+		stats = append(stats, fmt.Sprintf("▶️ **%s** — %s", p.Site.item(kindTrack, np.Track.ID, np.Track.Title, 60), p.Site.item(kindArtist, np.Artist.ID, np.Artist.Name, 40)))
 	}
 	stats = append(stats, fmt.Sprintf("**%s** plays · **%s** listened", num(pr.Plays), span(pr.ListeningTime.Duration)))
 	if s := p.All; s != nil {
@@ -214,13 +215,13 @@ func renderProfile(p profileView) view {
 
 	var favs []string
 	if a := p.TopArtist; a != nil {
-		favs = append(favs, fmt.Sprintf("🎤 **%s** · %s", md(a.Name, 60), plural(a.Plays, "play")))
+		favs = append(favs, fmt.Sprintf("🎤 **%s** · %s", p.Site.item(kindArtist, a.ID, a.Name, 60), plural(a.Plays, "play")))
 	}
 	if a := p.TopAlbum; a != nil {
-		favs = append(favs, fmt.Sprintf("💿 **%s** — %s · %s", md(a.Name, 50), md(a.Artist, 40), plural(a.Plays, "play")))
+		favs = append(favs, fmt.Sprintf("💿 **%s** — %s · %s", p.Site.item(kindAlbum, a.ID, a.Name, 50), md(a.Artist, 40), plural(a.Plays, "play")))
 	}
 	if t := p.TopTrack; t != nil {
-		favs = append(favs, fmt.Sprintf("🎵 **%s** — %s · %s", md(t.Name, 50), md(t.Artist, 40), plural(t.Plays, "play")))
+		favs = append(favs, fmt.Sprintf("🎵 **%s** — %s · %s", p.Site.item(kindTrack, t.ID, t.Name, 50), md(t.Artist, 40), plural(t.Plays, "play")))
 	}
 	if len(favs) > 0 {
 		parts = append(parts, discord.NewSmallSeparator(), discord.NewTextDisplay("**All-time favourites**\n"+strings.Join(favs, "\n")))
@@ -237,12 +238,16 @@ func renderProfile(p profileView) view {
 	}
 
 	t := p.Target.String()
-	parts = append(parts, actionRow(
+	buttons := []discord.InteractiveComponent{
 		discord.NewSecondaryButton("Artists", "/top/0/"+t+"/artist/all/1").WithEmoji(discord.ComponentEmoji{Name: "🎤"}),
 		discord.NewSecondaryButton("Albums", "/top/0/"+t+"/album/all/1").WithEmoji(discord.ComponentEmoji{Name: "💿"}),
 		discord.NewSecondaryButton("Tracks", "/top/0/"+t+"/track/all/1").WithEmoji(discord.ComponentEmoji{Name: "🎵"}),
 		discord.NewSecondaryButton("Recent", "/fmrecent/"+t).WithEmoji(discord.ComponentEmoji{Name: "🕘"}),
-	))
+	}
+	if page := p.Site.userURL(pr.Username); page != "" {
+		buttons = append(buttons, discord.NewLinkButton("FmTracker", page).WithEmoji(discord.ComponentEmoji{Name: "🔗"}))
+	}
+	parts = append(parts, actionRow(buttons...))
 
 	v := card(colorBrand, parts...)
 	if p.Cover != nil {

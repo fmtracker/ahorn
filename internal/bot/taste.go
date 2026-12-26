@@ -80,6 +80,7 @@ type sharedArtist struct {
 }
 
 type tasteView struct {
+	Site          site
 	Me, Them      string
 	Period        period
 	Score         *float64
@@ -132,7 +133,7 @@ func (b *Bot) taste(ctx context.Context, viewer snowflake.ID, mine, theirs store
 		}
 	}
 
-	t := tasteView{Me: mine.FmUsername, Them: theirs.FmUsername, Period: p}
+	t := tasteView{Site: b.site, Me: mine.FmUsername, Them: theirs.FmUsername, Period: p}
 	// femme scores over the last year whatever the period; keyed like /profile's, so they share it.
 	if s, err := cached(b, sides[1].ver.key("taste", viewer), allTimeTTL, func() (*fmtracker.Similarity, error) {
 		return b.API.WithToken(mine.AccessToken).Similarity(ctx, theirs.FmUsername)
@@ -149,7 +150,7 @@ func (b *Bot) taste(ctx context.Context, viewer snowflake.ID, mine, theirs store
 	if asImage {
 		return b.board(tasteBoard(t), coverAccent(t.Cover)), true
 	}
-	return renderTaste(t), true
+	return fitted(t.Site, func(s site) view { t.Site = s; return renderTaste(t) }), true
 }
 
 // sharedArtists is the artists in both lists, the ones both play a lot first.
@@ -200,7 +201,7 @@ func renderTaste(t tasteView) view {
 		summary += fmt.Sprintf(" · %d of your top %d genres", len(t.SharedGenres), t.GenresCounted)
 	}
 	parts := section(t.Cover, fmt.Sprintf("-# 🤝 Taste · %s", strings.ToLower(t.Period.Label)),
-		fmt.Sprintf("## %s & %s", md(t.Me, 32), md(t.Them, 32)), score+"\n"+summary)
+		fmt.Sprintf("## %s & %s", t.Site.user(t.Me, 32), t.Site.user(t.Them, 32)), score+"\n"+summary)
 	parts = append(parts, discord.NewSmallSeparator())
 
 	lines := []string{fmt.Sprintf("**Artists you share** · %s vs %s", md(t.Me, 24), md(t.Them, 24))}
@@ -212,7 +213,7 @@ func renderTaste(t tasteView) view {
 		case a.Their > a.Mine:
 			theirs = "**" + theirs + "**"
 		}
-		lines = append(lines, fmt.Sprintf("`%d` %s · %s vs %s", i+1, md(a.Name, 40), mine, theirs))
+		lines = append(lines, fmt.Sprintf("`%d` %s · %s vs %s", i+1, t.Site.item(kindArtist, a.ID, a.Name, 40), mine, theirs))
 	}
 	if len(t.Shared) == 0 {
 		lines = append(lines, "None of your top artists are the same.")

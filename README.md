@@ -124,6 +124,12 @@ per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is
   everyone else away with a message. risky actions ask first and every action is logged. caches,
   pause, maintenance and sign-ins are per process.
 
+Names link to the [FmTracker website](https://fm.elisiei.cc) (`FMTRACKER_WEB_URL`; set it empty
+for none): usernames to their profile, artists, albums, tracks and genres to their pages, and
+profiles and overviews get a button to theirs. Who Knows and crowns lists show each member's
+mention in a server, then their FmTracker name; global lists only the name. A page whose links
+would push it past Discord's 4000 characters is shown without them.
+
 `name` autocompletes from what you and others have played; empty means what you're playing.
 Buttons open private views; page buttons only work for whoever ran the command. Private femme
 profiles never show up in anyone else's lists.

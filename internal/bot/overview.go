@@ -38,11 +38,13 @@ func (b *Bot) onOverviewButton(_ discord.ButtonInteractionData, e *handler.Compo
 
 // ranked is an entry of a short ranking.
 type ranked struct {
+	ID    int64
 	Name  string
 	Plays int64
 }
 
 type overviewView struct {
+	Site   site
 	Item   item
 	Info   catalogInfo
 	Cover  *cover
@@ -64,7 +66,7 @@ func (b *Bot) overview(ctx context.Context, a asker, k kind, query string) (view
 		return b.resolveFailure(err), false
 	}
 	artwork := b.fetchArt(ctx, it) // while the index is read
-	o := overviewView{Item: it}
+	o := overviewView{Site: b.site, Item: it}
 	viewer := a.user.String()
 	if own, err := b.link(ctx, a.user); err == nil {
 		b.freshen(ctx, own)
@@ -102,7 +104,10 @@ func (b *Bot) overview(ctx context.Context, a asker, k kind, query string) (view
 		return b.resolveFailure(art.err), false
 	}
 	o.Info, o.Cover = art.info, art.cover
-	return renderOverview(o), true
+	if o.Item.ArtistR.ID == 0 {
+		o.Item.ArtistR = art.info.Artist
+	}
+	return fitted(o.Site, func(s site) view { o.Site = s; return renderOverview(o) }), true
 }
 
 // artistTops is an artist's most played tracks and albums: the viewer's when they listen to it,
@@ -116,7 +121,7 @@ func (b *Bot) artistTops(ctx context.Context, viewer, artist string, mine bool) 
 				b.Log.Warn("artist tops", "err", err)
 			}
 			for _, r := range rows {
-				out = append(out, ranked{r.Name, r.Plays})
+				out = append(out, ranked{r.ID, r.Name, r.Plays})
 			}
 			return out
 		}
@@ -125,7 +130,7 @@ func (b *Bot) artistTops(ctx context.Context, viewer, artist string, mine bool) 
 			b.Log.Warn("artist tops", "err", err)
 		}
 		for _, r := range rows {
-			out = append(out, ranked{r.Name, r.Plays})
+			out = append(out, ranked{r.ID, r.Name, r.Plays})
 		}
 		return out
 	}
@@ -147,7 +152,7 @@ func renderOverview(o overviewView) view {
 	if g := genres(info.Genres, 3); g != "" {
 		sub = append(sub, g)
 	}
-	head := itemHeading(it)
+	head := itemHeading(o.Site, it)
 	if len(sub) > 0 {
 		head = append(head, "-# "+strings.Join(sub, " · "))
 	}
@@ -172,7 +177,7 @@ func renderOverview(o overviewView) view {
 	if len(o.Top) > 0 {
 		var top []string
 		for i, r := range o.Top {
-			top = append(top, fmt.Sprintf("%s %s %s", rankMark(i+1), md(r.Name, 24), num(r.Plays)))
+			top = append(top, fmt.Sprintf("%s <@%s> %s %s", rankMark(i+1), r.UserID, o.Site.user(r.FmName, 24), num(r.Plays)))
 		}
 		stats = append(stats, "-# "+strings.Join(top, "  ·  "))
 	}
@@ -188,14 +193,14 @@ func renderOverview(o overviewView) view {
 		var lines []string
 		if len(o.Tracks) > 0 {
 			lines = append(lines, label("tracks"))
-			lines = append(lines, rankedLines(o.Tracks)...)
+			lines = append(lines, rankedLines(o.Site, kindTrack, o.Tracks)...)
 		}
 		if len(o.Albums) > 0 {
 			if len(lines) > 0 {
 				lines = append(lines, "")
 			}
 			lines = append(lines, label("albums"))
-			lines = append(lines, rankedLines(o.Albums)...)
+			lines = append(lines, rankedLines(o.Site, kindAlbum, o.Albums)...)
 		}
 		parts = append(parts, discord.NewSmallSeparator(), discord.NewTextDisplay(strings.Join(lines, "\n")))
 	}
@@ -206,6 +211,9 @@ func renderOverview(o overviewView) view {
 		buttons = append(buttons, discord.NewSecondaryButton("Who knows", "/wk/s/"+it.Kind.String()+"/"+id).WithEmoji(discord.ComponentEmoji{Name: "👥"}))
 	}
 	buttons = append(buttons, discord.NewSecondaryButton("Global who knows", "/wk/g/"+it.Kind.String()+"/"+id).WithEmoji(discord.ComponentEmoji{Name: "🌍"}))
+	if page := o.Site.itemURL(it.Kind, it.ID); page != "" {
+		buttons = append(buttons, discord.NewLinkButton("FmTracker", page).WithEmoji(discord.ComponentEmoji{Name: "🔗"}))
+	}
 	parts = append(parts, actionRow(buttons...))
 
 	v := card(colorBrand, parts...)
@@ -216,10 +224,10 @@ func renderOverview(o overviewView) view {
 	return v
 }
 
-func rankedLines(rs []ranked) []string {
+func rankedLines(s site, k kind, rs []ranked) []string {
 	lines := make([]string, len(rs))
 	for i, r := range rs {
-		lines[i] = fmt.Sprintf("`%d` %s · %s", i+1, md(r.Name, 60), plural(r.Plays, "play"))
+		lines[i] = fmt.Sprintf("`%d` %s · %s", i+1, s.item(k, r.ID, r.Name, 60), plural(r.Plays, "play"))
 	}
 	return lines
 }

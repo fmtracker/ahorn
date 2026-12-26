@@ -33,7 +33,9 @@ func newTestBot(t *testing.T, ctx context.Context, apiURL string) *Bot {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(ctx, api, "app-1", st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b := New(ctx, api, "app-1", st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b.site = "" // links are tested on their own, in site_test.go
+	return b
 }
 
 // rendered is the message JSON with Discord's <> escapes undone, for substring checks.

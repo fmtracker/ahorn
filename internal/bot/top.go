@@ -127,6 +127,7 @@ func (b *Bot) flipTop(e *handler.ComponentEvent, ownerVar string, p period, page
 }
 
 type topView struct {
+	Site          site
 	Owner, Target snowflake.ID
 	Username      string
 	Kind          kind
@@ -160,14 +161,14 @@ func (b *Bot) topPage(ctx context.Context, viewer, target snowflake.ID, link sto
 	if err != nil {
 		return b.apiFailure(ctx, rd, link.FmUsername, err), false
 	}
-	t := topView{Owner: viewer, Target: target, Username: link.FmUsername, Kind: k, Period: p, Page: page, Items: items}
+	t := topView{Site: b.site, Owner: viewer, Target: target, Username: link.FmUsername, Kind: k, Period: p, Page: page, Items: items}
 	if len(items) > topPageSize {
 		t.Items, t.More = items[:topPageSize], true
 	}
 	if len(t.Items) > 0 {
 		t.Cover = b.topCover(ctx, k, t.Items[0])
 	}
-	return renderTop(t), true
+	return fitted(t.Site, func(s site) view { t.Site = s; return renderTop(t) }), true
 }
 
 // topCover is the art of a list's first entry.
@@ -202,7 +203,7 @@ func topName(k kind, it fmtracker.TopItem) string {
 
 func renderTop(t topView) view {
 	head := fmt.Sprintf("-# %s Top %s · %s", kindIcon[t.Kind], t.Kind.plural(), strings.ToLower(t.Period.Label))
-	parts := section(t.Cover, head, "## "+md(t.Username, 40), fmt.Sprintf("-# page %d", t.Page))
+	parts := section(t.Cover, head, "## "+t.Site.user(t.Username, 40), fmt.Sprintf("-# page %d", t.Page))
 	parts = append(parts, discord.NewSmallSeparator())
 
 	if len(t.Items) == 0 {
@@ -215,7 +216,7 @@ func renderTop(t topView) view {
 		lines := make([]string, len(t.Items))
 		for i, it := range t.Items {
 			n := (t.Page-1)*topPageSize + i + 1
-			name := "**" + topName(t.Kind, it) + "**"
+			name := "**" + linked(topName(t.Kind, it), t.Site.itemURL(t.Kind, it.ID)) + "**"
 			if it.Artist != "" {
 				name += " — " + md(it.Artist, 40)
 			}

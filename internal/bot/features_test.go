@@ -157,9 +157,9 @@ func TestServerChartAndCrowns(t *testing.T) {
 
 	bob, _ := b.crownsPage(ctx, a, 2, "BOB", 1)
 	checkLimits(t, "crowns", bob)
-	contains(t, "bob's crowns", bob, "BOB · 1 crown", "`1` **Architects** · 80 plays · ahead of **ALICE** by 30", "**Most crowns here**")
+	contains(t, "bob's crowns", bob, "BOB · 1 crown", "`1` **Architects** · 80 plays · ahead of alice by 30", "-# <@2> bob · artists", "👑 <@1> alice · 1", "🥈 <@2> **bob** · 1", "**Most crowns here**")
 	alice, _ := b.crownsPage(ctx, a, 1, "", 1)
-	contains(t, "alice's crowns", alice, "ALICE · 1 crown", "**Gojira** · 40 plays · unchallenged", "👑 __ALICE__ · 1")
+	contains(t, "alice's crowns", alice, "ALICE · 1 crown", "**Gojira** · 40 plays · unchallenged", "👑 <@1> **alice** · 1")
 	cara, _ := b.crownsPage(ctx, a, 3, "", 1)
 	contains(t, "cara's crowns", cara, "0 crowns", "Private profiles hold no crowns.")
 

@@ -203,6 +203,12 @@ func run(log *slog.Logger, level *slog.LevelVar) error {
 	app := ahornbot.New(ctx, api, clientID, st, log)
 	app.DevIDs, app.LogLevel, app.Shutdown = devs, level, stop
 	app.APIURL, app.CommandGuilds, app.IndexerOn = withoutUserinfo(apiURL), guildIDs, indexer
+	// The FmTracker website names link to; set but empty turns the links off.
+	if web, ok := os.LookupEnv("FMTRACKER_WEB_URL"); ok {
+		if err := app.SetWebsite(web); err != nil {
+			return fmt.Errorf("FMTRACKER_WEB_URL: %w", err)
+		}
+	}
 	r := handler.New()
 	app.Register(r)
 

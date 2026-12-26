@@ -40,6 +40,7 @@ type Bot struct {
 
 	ops      *ops
 	renders  chan struct{} // image renders running; see render
+	site     site          // the FmTracker website names link to
 	clientID string        // femme app, also its API key
 	ctx      context.Context
 	wg       sync.WaitGroup
@@ -70,6 +71,7 @@ func New(ctx context.Context, api *fmtracker.Client, clientID string, st *store.
 		ops:        newOps(),
 		renders:    make(chan struct{}, max(2, runtime.GOMAXPROCS(0))),
 		clientID:   clientID,
+		site:       DefaultWebsite,
 		art:        cache.New[string, *cover](artCacheSize),
 		reads:      cache.New[string, any](readCacheSize),
 		logins:     make(map[snowflake.ID]*pendingLogin),

@@ -145,11 +145,13 @@ func (b *Bot) itemCover(ctx context.Context, it item, info catalogInfo) *cover {
 
 type wkRow struct {
 	UserID string
-	Name   string
+	Name   string // the server display name, or the FmTracker name in global lists
+	FmName string // the FmTracker name, linked to the profile
 	Plays  int64
 }
 
 type whoKnowsView struct {
+	Site        site
 	Item        item
 	Global      bool
 	InGuild     bool
@@ -203,7 +205,7 @@ func (b *Bot) guildTop(ctx context.Context, a asker, it item, n int) ([]wkRow, e
 	rows = b.verified(ctx, a.rest, *a.guild, rows)
 	out := make([]wkRow, 0, n)
 	for _, r := range rows[:min(n, len(rows))] {
-		out = append(out, wkRow{UserID: r.DiscordUserID, Name: r.DisplayName, Plays: r.Plays})
+		out = append(out, wkRow{UserID: r.DiscordUserID, Name: r.DisplayName, FmName: r.FmUsername, Plays: r.Plays})
 	}
 	return out, nil
 }
@@ -217,7 +219,7 @@ func (b *Bot) whoKnows(ctx context.Context, a asker, k kind, query string, globa
 	if own, err := b.link(ctx, a.user); err == nil {
 		b.freshen(ctx, own)
 	}
-	w := whoKnowsView{Item: it, Global: global || a.guild == nil, InGuild: a.guild != nil, Viewer: a.user.String()}
+	w := whoKnowsView{Site: b.site, Item: it, Global: global || a.guild == nil, InGuild: a.guild != nil, Viewer: a.user.String()}
 
 	guildID := ""
 	if w.Global {
@@ -226,7 +228,7 @@ func (b *Bot) whoKnows(ctx context.Context, a asker, k kind, query string, globa
 			return b.indexFailure(err), false
 		}
 		for _, r := range rows {
-			w.Rows = append(w.Rows, wkRow{UserID: r.DiscordUserID, Name: r.FmUsername, Plays: r.Plays})
+			w.Rows = append(w.Rows, wkRow{UserID: r.DiscordUserID, Name: r.FmUsername, FmName: r.FmUsername, Plays: r.Plays})
 		}
 	} else {
 		guildID = a.guild.String()
@@ -260,11 +262,14 @@ func (b *Bot) whoKnows(ctx context.Context, a asker, k kind, query string, globa
 	}
 	if art.err == nil {
 		w.Catalog, w.Cover = &art.info, art.cover
+		if w.Item.ArtistR.ID == 0 {
+			w.Item.ArtistR = art.info.Artist
+		}
 	}
 	if a.canvas {
 		return b.board(whoKnowsBoard(w), coverAccent(w.Cover), whoKnowsButtons(w)), true
 	}
-	return renderWhoKnows(w), true
+	return fitted(w.Site, func(s site) view { w.Site = s; return renderWhoKnows(w) }), true
 }
 
 func (b *Bot) indexFailure(err error) view {
@@ -274,13 +279,27 @@ func (b *Bot) indexFailure(err error) view {
 
 var kindIcon = [...]string{kindArtist: "🎤", kindAlbum: "💿", kindTrack: "🎵", kindGenre: "🏷️", kindCountry: "🗺️", kindYear: "📅"}
 
-// itemHeading is the title lines of an item: its name, then its artist for albums and tracks.
-func itemHeading(it item) []string {
-	lines := []string{"## " + md(it.Name, 90)}
+// itemHeading is the title lines of an item: its name, then its artist for albums and tracks,
+// linked to their pages when their ids are known.
+func itemHeading(s site, it item) []string {
+	lines := []string{"## " + s.item(it.Kind, it.ID, it.Name, 90)}
 	if it.Kind != kindArtist {
-		lines = append(lines, "by **"+md(it.Artist, 80)+"**")
+		lines = append(lines, "by **"+s.item(kindArtist, it.ArtistR.ID, it.Artist, 80)+"**")
 	}
 	return lines
+}
+
+// listener is a Who Knows entry's name: in a server, the member's mention, then their FmTracker
+// name linked to their profile; elsewhere the name alone. The viewer's name is in bold.
+func (w whoKnowsView) listener(r wkRow) string {
+	name := w.Site.user(r.FmName, 32)
+	if r.UserID == w.Viewer {
+		name = "**" + name + "**"
+	}
+	if w.InGuild && !w.Global {
+		return "<@" + r.UserID + "> " + name
+	}
+	return name
 }
 
 func renderWhoKnows(w whoKnowsView) view {
@@ -288,18 +307,14 @@ func renderWhoKnows(w whoKnowsView) view {
 	if w.Global {
 		where = "on ahorn"
 	}
-	head := append([]string{fmt.Sprintf("-# %s Who knows %s", kindIcon[w.Item.Kind], where)}, itemHeading(w.Item)...)
+	head := append([]string{fmt.Sprintf("-# %s Who knows %s", kindIcon[w.Item.Kind], where)}, itemHeading(w.Site, w.Item)...)
 	parts := section(w.Cover, head[0], strings.Join(head[1:], "\n"),
 		fmt.Sprintf("-# %s · %s", plural(w.Listeners, "listener"), plural(w.Plays, "play")))
 	parts = append(parts, discord.NewSmallSeparator())
 
 	var lines []string
 	for i, r := range w.Rows {
-		name := "**" + md(r.Name, 32) + "**"
-		if r.UserID == w.Viewer {
-			name = "__" + name + "__"
-		}
-		lines = append(lines, fmt.Sprintf("%s %s · %s", rankMark(i+1), name, plural(r.Plays, "play")))
+		lines = append(lines, fmt.Sprintf("%s %s · %s", rankMark(i+1), w.listener(r), plural(r.Plays, "play")))
 	}
 	if len(lines) == 0 {
 		where := "here"
@@ -309,7 +324,8 @@ func renderWhoKnows(w whoKnowsView) view {
 		lines = append(lines, fmt.Sprintf("Nobody %s has played this yet.", where))
 	}
 	if w.ViewerRank > 0 {
-		lines = append(lines, "-# ⋯", fmt.Sprintf("`%d` __**%s**__ · %s", w.ViewerRank, md(w.ViewerName, 32), plural(w.ViewerPlays, "play")))
+		you := wkRow{UserID: w.Viewer, FmName: w.ViewerName}
+		lines = append(lines, "-# ⋯", fmt.Sprintf("`%d` %s · %s", w.ViewerRank, w.listener(you), plural(w.ViewerPlays, "play")))
 	}
 	parts = append(parts, discord.NewTextDisplay(strings.Join(lines, "\n")))
 

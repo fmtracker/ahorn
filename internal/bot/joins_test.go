@@ -45,7 +45,7 @@ func TestFemmeJoins(t *testing.T) {
 	if !ok {
 		t.Fatal(rendered(t, v.update()))
 	}
-	contains(t, "who knows", v, "## Artist 70", "2 listeners · 135 plays", "👑 **bob** · 80 plays", "🥈 __**alice**__ · 55 plays", `"/ov/artist/70"`)
+	contains(t, "who knows", v, "## Artist 70", "2 listeners · 135 plays", "👑 bob · 80 plays", "🥈 **alice** · 55 plays", `"/ov/artist/70"`)
 	if plays(t, b, "1", kindArtist, 7) != 0 {
 		t.Fatal("counts stayed under the old id")
 	}

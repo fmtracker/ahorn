@@ -88,6 +88,7 @@ func (b *Bot) onChartPeriod(data discord.SelectMenuInteractionData, e *handler.C
 }
 
 type collageView struct {
+	Site          site
 	Owner, Target snowflake.ID
 	Username      string
 	Size          int
@@ -115,7 +116,7 @@ func (b *Bot) collage(ctx context.Context, viewer, target snowflake.ID, link sto
 	if err != nil {
 		return b.apiFailure(ctx, rd, link.FmUsername, err), false
 	}
-	c := collageView{Owner: viewer, Target: target, Username: link.FmUsername, Size: size, Period: p, Albums: albums}
+	c := collageView{Site: b.site, Owner: viewer, Target: target, Username: link.FmUsername, Size: size, Period: p, Albums: albums}
 	if len(albums) > 0 {
 		// The same albums give the same image, so it is kept as long as the list is.
 		c.Image, err = cached(b, ver.key("collage", p.Key, size), ttl, func() ([]byte, error) {
@@ -155,7 +156,7 @@ func renderCollage(c collageView) view {
 		total += a.Plays
 	}
 	parts := []discord.ContainerSubComponent{discord.NewTextDisplay(fmt.Sprintf("-# 🖼️ Album chart · %s\n## %s\n-# %d×%d · %s · %s",
-		strings.ToLower(c.Period.Label), md(c.Username, 40), c.Size, c.Size, plural(len(c.Albums), "album"), plural(total, "play")))}
+		strings.ToLower(c.Period.Label), c.Site.user(c.Username, 40), c.Size, c.Size, plural(len(c.Albums), "album"), plural(total, "play")))}
 	if c.Image != nil {
 		var alt []string
 		for _, a := range c.Albums {

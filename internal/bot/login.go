@@ -182,7 +182,7 @@ func (b *Bot) finishLogin(ctx context.Context, userID snowflake.ID, token *fmtra
 
 	return card(colorOK, discord.NewTextDisplay(fmt.Sprintf(
 		"### Linked to %s\nTry `/fm` to show what you're playing, or `/recent` for your history.\n-# ahorn can read your plays, including a private profile. It cannot scrobble or change your account. `/logout` revokes access.",
-		md(me.Username, 64))))
+		b.site.user(me.Username, 64))))
 }
 
 func renderLoginPrompt(d *fmtracker.DeviceAuth, expires time.Time, current string) view {

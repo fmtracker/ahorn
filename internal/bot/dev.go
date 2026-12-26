@@ -659,7 +659,7 @@ func (b *Bot) devUsers(ctx context.Context, arg string, f *flash) view {
 	var options []discord.StringSelectMenuOption
 	for i, l := range links {
 		lines = append(lines, fmt.Sprintf("`%d` **%s** · <@%s> · %s · %s%s", (page-1)*devUsersPerPage+i+1,
-			md(l.FmUsername, 40), l.DiscordUserID, plural(l.PlayTotal, "play"), indexState(l), privateMark(l)))
+			b.site.user(l.FmUsername, 40), l.DiscordUserID, plural(l.PlayTotal, "play"), indexState(l), privateMark(l)))
 		options = append(options, discord.NewStringSelectMenuOption(clip(l.FmUsername, 100), l.DiscordUserID).
 			WithDescription(clip(fmt.Sprintf("%s · %s plays", l.DiscordUserID, num(l.PlayTotal)), 100)))
 	}
@@ -798,7 +798,7 @@ func (b *Bot) devUser(ctx context.Context, c *disgobot.Client, id string, f *fla
 	}
 
 	cancelLogin := button("Cancel sign-in", "🔑", "/dev/do/cancel-login/"+id).WithDisabled(pending == nil)
-	return devFrame("user", md(l.FmUsername, 64), f, colorBrand, []string{link, femme, index, servers},
+	return devFrame("user", b.site.user(l.FmUsername, 64), f, colorBrand, []string{link, femme, index, servers},
 		actionRow(
 			discord.NewPrimaryButton("Rebuild now", "/dev/do/rebuild/"+id).WithEmoji(discord.ComponentEmoji{Name: "🔁"}),
 			button("Update now", "⏩", "/dev/do/update/"+id),

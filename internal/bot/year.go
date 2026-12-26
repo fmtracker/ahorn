@@ -49,6 +49,7 @@ func (b *Bot) onYear(d discord.SlashCommandInteractionData, e *handler.CommandEv
 }
 
 type yearView struct {
+	Site           site
 	Username       string
 	Year           int
 	Now            time.Time
@@ -78,7 +79,7 @@ func (b *Bot) yearInReview(ctx context.Context, viewer, target snowflake.ID, lin
 	ver := versionOf(rd, link, profile.Plays)
 	user := link.FmUsername
 
-	y := yearView{Username: user, Year: year, Now: now}
+	y := yearView{Site: b.site, Username: user, Year: year, Now: now}
 	var sumErr error
 	var months []fmtracker.Bucket
 	var wg sync.WaitGroup
@@ -123,7 +124,7 @@ func (b *Bot) yearInReview(ctx context.Context, viewer, target snowflake.ID, lin
 	if len(y.Artists) > 0 {
 		y.Cover = b.cover(ctx, fmtracker.Named{ID: y.Artists[0].ID, Name: y.Artists[0].Name}, nil)
 	}
-	return renderYear(y), true
+	return fitted(y.Site, func(s site) view { y.Site = s; return renderYear(y) }), true
 }
 
 func renderYear(y yearView) view {
@@ -144,7 +145,7 @@ func renderYear(y yearView) view {
 		}
 		head += fmt.Sprintf(" · %s %.0f%% on %d", arrow, abs(change), y.Year-1)
 	}
-	parts := section(y.Cover, "-# 📅 Year in review · "+md(y.Username, 40), "## "+title,
+	parts := section(y.Cover, "-# 📅 Year in review · "+y.Site.user(y.Username, 40), "## "+title,
 		head+fmt.Sprintf("\n%s · %s · %s", plural(s.Artists, "artist"), plural(s.Albums, "album"), plural(s.Tracks, "track")))
 
 	var facts []string
@@ -162,13 +163,13 @@ func renderYear(y yearView) view {
 	}
 	parts = append(parts, discord.NewSmallSeparator())
 
-	list := func(title string, items []fmtracker.TopItem) string {
+	list := func(title string, k kind, items []fmtracker.TopItem) string {
 		if len(items) == 0 {
 			return ""
 		}
 		lines := []string{"**" + title + "**"}
 		for i, it := range items {
-			name := md(it.Name, 50)
+			name := y.Site.item(k, it.ID, it.Name, 50)
 			if it.Artist != "" {
 				name += " — " + md(it.Artist, 30)
 			}
@@ -177,7 +178,7 @@ func renderYear(y yearView) view {
 		return strings.Join(lines, "\n")
 	}
 	var blocks []string
-	for _, b := range []string{list("Top artists", y.Artists), list("Top albums", y.Albums), list("Top tracks", y.Tracks)} {
+	for _, b := range []string{list("Top artists", kindArtist, y.Artists), list("Top albums", kindAlbum, y.Albums), list("Top tracks", kindTrack, y.Tracks)} {
 		if b != "" {
 			blocks = append(blocks, b)
 		}
@@ -188,7 +189,7 @@ func renderYear(y yearView) view {
 	if len(y.Genres) > 0 {
 		var g []string
 		for _, it := range y.Genres {
-			g = append(g, md(it.Name, 30))
+			g = append(g, y.Site.item(kindGenre, it.ID, it.Name, 30))
 		}
 		parts = append(parts, discord.NewSmallSeparator(), discord.NewTextDisplay("🏷️ "+strings.Join(g, " · ")))
 	}

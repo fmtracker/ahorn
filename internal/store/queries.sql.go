@@ -373,8 +373,8 @@ func (q *Queries) GetLink(ctx context.Context, discordUserID string) (Link, erro
 }
 
 const guildCrowns = `-- name: GuildCrowns :many
-SELECT item_id, name, discord_user_id, display_name, plays, place FROM (
-    SELECT p.item_id, i.name, p.discord_user_id, g.display_name, p.plays,
+SELECT item_id, name, discord_user_id, display_name, fm_username, plays, place FROM (
+    SELECT p.item_id, i.name, p.discord_user_id, g.display_name, l.fm_username, p.plays,
         row_number() OVER (PARTITION BY p.item_id ORDER BY p.plays DESC, p.discord_user_id) AS place
     FROM guild_users g
     JOIN links l ON l.discord_user_id = g.discord_user_id AND NOT l.is_private
@@ -396,6 +396,7 @@ type GuildCrownsRow struct {
 	Name          string
 	DiscordUserID string
 	DisplayName   string
+	FmUsername    string
 	Plays         int64
 	Place         int64
 }
@@ -416,6 +417,7 @@ func (q *Queries) GuildCrowns(ctx context.Context, arg GuildCrownsParams) ([]Gui
 			&i.Name,
 			&i.DiscordUserID,
 			&i.DisplayName,
+			&i.FmUsername,
 			&i.Plays,
 			&i.Place,
 		); err != nil {

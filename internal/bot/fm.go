@@ -31,7 +31,7 @@ func (b *Bot) onFM(d discord.SlashCommandInteractionData, e *handler.CommandEven
 		return failPublic(e, b.apiFailure(e.Ctx, rd, link.FmUsername, err))
 	}
 
-	np := playing{Username: profile.Username, Target: target.ID, InGuild: e.GuildID() != nil}
+	np := playing{Site: b.site, Username: profile.Username, Target: target.ID, InGuild: e.GuildID() != nil}
 	if p := profile.NowPlaying; p != nil {
 		np.Live, np.Track, np.Artist, np.Album, np.At, np.Client = true, p.Track.Title, p.Artist.Name, p.Album, p.StartedAt.Unix(), p.Client
 		np.TrackID, np.ArtistID = p.Track.ID, p.Artist.ID
@@ -69,6 +69,7 @@ func (b *Bot) onFM(d discord.SlashCommandInteractionData, e *handler.CommandEven
 
 // playing is what /fm shows: the live track, or the last play when Live is false.
 type playing struct {
+	Site       site
 	Username   string
 	Target     snowflake.ID
 	InGuild    bool
@@ -88,7 +89,7 @@ type playing struct {
 const canvasFile = "fm.png"
 
 func renderPlaying(p playing) view {
-	user := md(p.Username, 64)
+	user := p.Site.user(p.Username, 64)
 	buttons := []discord.InteractiveComponent{
 		discord.NewSecondaryButton("Recent plays", fmt.Sprintf("/fmrecent/%s", p.Target)).
 			WithEmoji(discord.ComponentEmoji{Name: "🕘"}),
@@ -117,11 +118,11 @@ func renderPlaying(p playing) view {
 		accent = p.Cover.Color
 	}
 
-	byline := "by **" + md(p.Artist, 100) + "**"
+	byline := "by **" + p.Site.item(kindArtist, p.ArtistID, p.Artist, 100) + "**"
 	if p.Album != nil {
-		byline += "\non *" + md(p.Album.Title, 100) + "*"
+		byline += "\non *" + p.Site.item(kindAlbum, p.Album.ID, p.Album.Title, 100) + "*"
 	}
-	parts := section(p.Cover, label, "## "+md(p.Track, 120), byline)
+	parts := section(p.Cover, label, "## "+p.Site.item(kindTrack, p.TrackID, p.Track, 120), byline)
 
 	meta := []string{}
 	if p.Live {

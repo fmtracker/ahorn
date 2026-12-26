@@ -57,6 +57,7 @@ func (b *Bot) onPlays(d discord.SlashCommandInteractionData, e *handler.CommandE
 }
 
 type playsView struct {
+	Site        site
 	Item        item
 	Username    string
 	Self        bool
@@ -82,7 +83,7 @@ func (b *Bot) plays(ctx context.Context, a asker, link store.Link, self bool, k 
 			link = fresh
 		}
 	}
-	p := playsView{Item: it, Username: link.FmUsername, Self: self, Total: link.PlayTotal, CountedTill: link.UpdatedAt}
+	p := playsView{Site: b.site, Item: it, Username: link.FmUsername, Self: self, Total: link.PlayTotal, CountedTill: link.UpdatedAt}
 	p.Plays = b.userPlays(ctx, link.DiscordUserID, it)
 	if p.Plays > 0 && !link.IsPrivate {
 		p.GlobalRank = b.rank(ctx, it, p.Plays, "")
@@ -97,6 +98,9 @@ func (b *Bot) plays(ctx context.Context, a asker, link store.Link, self bool, k 
 	}
 	if art.err == nil {
 		p.Catalog, p.Cover = &art.info, art.cover
+		if p.Item.ArtistR.ID == 0 {
+			p.Item.ArtistR = art.info.Artist
+		}
 	}
 	return renderPlays(p), true
 }
@@ -104,10 +108,10 @@ func (b *Bot) plays(ctx context.Context, a asker, link store.Link, self bool, k 
 func renderPlays(p playsView) view {
 	who := "You have"
 	if !p.Self {
-		who = md(p.Username, 40) + " has"
+		who = p.Site.user(p.Username, 40) + " has"
 	}
-	head := itemHeading(p.Item)
-	parts := section(p.Cover, fmt.Sprintf("-# %s Plays · %s", kindIcon[p.Item.Kind], md(p.Username, 40)), head[0], strings.Join(head[1:], "\n"))
+	head := itemHeading(p.Site, p.Item)
+	parts := section(p.Cover, fmt.Sprintf("-# %s Plays · %s", kindIcon[p.Item.Kind], p.Site.user(p.Username, 40)), head[0], strings.Join(head[1:], "\n"))
 	parts = append(parts, discord.NewSmallSeparator())
 
 	var lines []string
@@ -115,7 +119,7 @@ func renderPlays(p playsView) view {
 	case p.Plays == 0 && p.Self:
 		lines = append(lines, fmt.Sprintf("You haven't played this %s yet.", p.Item.Kind))
 	case p.Plays == 0:
-		lines = append(lines, fmt.Sprintf("%s hasn't played this %s yet.", md(p.Username, 40), p.Item.Kind))
+		lines = append(lines, fmt.Sprintf("%s hasn't played this %s yet.", p.Site.user(p.Username, 40), p.Item.Kind))
 	default:
 		line := fmt.Sprintf("%s **%s** of it", who, plural(p.Plays, "play"))
 		if p.Total > 0 {
@@ -192,6 +196,7 @@ func (b *Bot) onPace(d discord.SlashCommandInteractionData, e *handler.CommandEv
 }
 
 type paceView struct {
+	Site       site
 	Username   string
 	Plays      int64
 	Goal       int64
@@ -220,7 +225,7 @@ func (b *Bot) pace(ctx context.Context, viewer, target snowflake.ID, link store.
 	if err := cmpErr(err1, err2); err != nil {
 		return b.apiFailure(ctx, rd, link.FmUsername, err), false
 	}
-	p := paceView{Username: link.FmUsername, Plays: int64(profile.Plays), Now: now, AskedGoal: goal > 0}
+	p := paceView{Site: b.site, Username: link.FmUsername, Plays: int64(profile.Plays), Now: now, AskedGoal: goal > 0}
 	p.Recent = float64(recent.Plays) / paceWindow
 	if first := all.FirstAt.Time; !first.IsZero() {
 		p.Since = first
@@ -262,7 +267,7 @@ func nextMilestone(plays int64) int64 {
 }
 
 func renderPace(p paceView) view {
-	parts := []discord.ContainerSubComponent{discord.NewTextDisplay(fmt.Sprintf("-# 🏁 Pace · %s\n## %s", md(p.Username, 40), plural(p.Goal, "play")))}
+	parts := []discord.ContainerSubComponent{discord.NewTextDisplay(fmt.Sprintf("-# 🏁 Pace · %s\n## %s", p.Site.user(p.Username, 40), plural(p.Goal, "play")))}
 	var lines []string
 	togo := p.Goal - p.Plays
 	switch {

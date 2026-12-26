@@ -111,15 +111,16 @@ func (b *Bot) recentPage(ctx context.Context, viewer, target snowflake.ID, link 
 	if err != nil {
 		return b.apiFailure(ctx, rd, link.FmUsername, err), false
 	}
-	r := recentView{Owner: viewer, Target: target, Username: link.FmUsername, Page: page, Scrobbles: history.Scrobbles, Next: history.Next}
+	r := recentView{Site: b.site, Owner: viewer, Target: target, Username: link.FmUsername, Page: page, Scrobbles: history.Scrobbles, Next: history.Next}
 	if len(history.Scrobbles) > 0 {
 		s := history.Scrobbles[0]
 		r.Cover = b.cover(ctx, s.Artist, s.Album)
 	}
-	return renderRecent(r), true
+	return fitted(r.Site, func(s site) view { r.Site = s; return renderRecent(r) }), true
 }
 
 type recentView struct {
+	Site          site
 	Owner, Target snowflake.ID
 	Username      string
 	Page          int
@@ -129,7 +130,7 @@ type recentView struct {
 }
 
 func renderRecent(r recentView) view {
-	user := md(r.Username, 64)
+	user := r.Site.user(r.Username, 64)
 	base := fmt.Sprintf("/recent/%s/%s", r.Owner, r.Target)
 	newest := discord.NewSecondaryButton("Newest", base+"/1/-").WithEmoji(discord.ComponentEmoji{Name: "⏮️"})
 	if r.Page == 1 {
@@ -151,9 +152,9 @@ func renderRecent(r recentView) view {
 	for i, s := range r.Scrobbles {
 		sub := timestamp(s.ListenedAt.Unix(), "R")
 		if s.Album != nil {
-			sub = "*" + md(s.Album.Title, 50) + "* · " + sub
+			sub = "*" + r.Site.item(kindAlbum, s.Album.ID, s.Album.Title, 50) + "* · " + sub
 		}
-		lines[i] = fmt.Sprintf("**%s** — %s\n-# %s", md(s.Track.Title, 60), md(s.Artist.Name, 40), sub)
+		lines[i] = fmt.Sprintf("**%s** — %s\n-# %s", r.Site.item(kindTrack, s.Track.ID, s.Track.Title, 60), r.Site.item(kindArtist, s.Artist.ID, s.Artist.Name, 40), sub)
 	}
 
 	older := discord.NewSecondaryButton("Older", fmt.Sprintf("%s/%d/end", base, r.Page+1)).

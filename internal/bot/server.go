@@ -88,6 +88,7 @@ func (b *Bot) onServerWhoKnows(data discord.SelectMenuInteractionData, e *handle
 }
 
 type serverChart struct {
+	Site    site
 	Canvas  bool
 	Owner   snowflake.ID
 	Scope   string
@@ -116,7 +117,7 @@ func (b *Bot) serverTop(ctx context.Context, a asker, k kind, page int) (view, b
 	if err != nil {
 		return b.indexFailure(err), false
 	}
-	c := serverChart{Canvas: a.canvas, Owner: a.user, Scope: b.guildName(ctx, a.rest, *a.guild), Kind: k, Page: page, Members: got.members, Rows: got.rows}
+	c := serverChart{Site: b.site, Canvas: a.canvas, Owner: a.user, Scope: b.guildName(ctx, a.rest, *a.guild), Kind: k, Page: page, Members: got.members, Rows: got.rows}
 	if len(c.Rows) > serverPageSize {
 		c.Rows, c.More = c.Rows[:serverPageSize], true
 	}
@@ -127,7 +128,7 @@ func (b *Bot) serverTop(ctx context.Context, a asker, k kind, page int) (view, b
 	if c.Canvas {
 		return b.board(serverBoard(c), coverAccent(c.Cover), serverControls(c)...), true
 	}
-	return renderServerChart(c), true
+	return fitted(c.Site, func(s site) view { c.Site = s; return renderServerChart(c) }), true
 }
 
 func renderServerChart(c serverChart) view {
@@ -139,7 +140,7 @@ func renderServerChart(c serverChart) view {
 	var lines []string
 	for i, r := range c.Rows {
 		n := (c.Page-1)*serverPageSize + i + 1
-		name := "**" + md(r.Name, 60) + "**"
+		name := "**" + c.Site.item(c.Kind, r.ID, r.Name, 60) + "**"
 		if r.Artist != "" {
 			name += " — " + md(r.Artist, 40)
 		}
@@ -205,12 +206,14 @@ type crown struct {
 	ArtistID  int64
 	Artist    string
 	Plays     int64
-	Next      string // who comes second, empty when nobody does
+	Next      string // who comes second, by server name; empty when nobody does
+	NextFm    string // their FmTracker name
 	NextPlays int64
 }
 
 type crownHolder struct {
-	UserID, Name string
+	UserID, Name string // Name is the server display name
+	FmName       string
 	Crowns       int
 }
 
@@ -233,17 +236,17 @@ func (b *Bot) crowns(ctx context.Context, guildID string) (*crownBoard, error) {
 // boardOf builds the board from rows ordered by artist, then place.
 func boardOf(rows []store.GuildCrownsRow) *crownBoard {
 	board := &crownBoard{byUser: map[string][]crown{}}
-	names := map[string]string{}
+	names, fmNames := map[string]string{}, map[string]string{}
 	var holder string
 	for _, r := range rows {
-		names[r.DiscordUserID] = r.DisplayName
+		names[r.DiscordUserID], fmNames[r.DiscordUserID] = r.DisplayName, r.FmUsername
 		if r.Place == 1 {
 			holder = r.DiscordUserID
 			board.byUser[holder] = append(board.byUser[holder], crown{ArtistID: r.ItemID, Artist: r.Name, Plays: r.Plays})
 			continue
 		}
 		if own := board.byUser[holder]; len(own) > 0 && own[len(own)-1].ArtistID == r.ItemID {
-			own[len(own)-1].Next, own[len(own)-1].NextPlays = r.DisplayName, r.Plays
+			own[len(own)-1].Next, own[len(own)-1].NextFm, own[len(own)-1].NextPlays = r.DisplayName, r.FmUsername, r.Plays
 		}
 	}
 	for id, list := range board.byUser {
@@ -253,7 +256,7 @@ func boardOf(rows []store.GuildCrownsRow) *crownBoard {
 			}
 			return strings.Compare(a.Artist, b.Artist)
 		})
-		board.holders = append(board.holders, crownHolder{UserID: id, Name: names[id], Crowns: len(list)})
+		board.holders = append(board.holders, crownHolder{UserID: id, Name: names[id], FmName: fmNames[id], Crowns: len(list)})
 	}
 	slices.SortFunc(board.holders, func(a, b crownHolder) int {
 		if a.Crowns != b.Crowns {
@@ -310,6 +313,8 @@ type crownsView struct {
 	Cover         *cover // the top crown's artist, for the image
 	Owner, Target snowflake.ID
 	Name, Scope   string
+	FmName        string // the target's FmTracker name, linked to their profile
+	Site          site
 	Private       bool
 	Crowns        []crown
 	Page          int
@@ -321,14 +326,14 @@ func (b *Bot) crownsPage(ctx context.Context, a asker, target snowflake.ID, name
 	if err != nil {
 		return b.indexFailure(err), false
 	}
-	c := crownsView{Canvas: a.canvas, Owner: a.user, Target: target, Name: name, Scope: b.guildName(ctx, a.rest, *a.guild), Crowns: board.byUser[target.String()], Page: page, Holders: board.holders}
+	c := crownsView{Site: b.site, Canvas: a.canvas, Owner: a.user, Target: target, Name: name, Scope: b.guildName(ctx, a.rest, *a.guild), Crowns: board.byUser[target.String()], Page: page, Holders: board.holders}
 	for _, h := range board.holders {
 		if h.UserID == target.String() && c.Name == "" {
 			c.Name = h.Name
 		}
 	}
 	if l, err := b.link(ctx, target); err == nil {
-		c.Private = l.IsPrivate
+		c.Private, c.FmName = l.IsPrivate, l.FmUsername
 		if c.Name == "" {
 			c.Name = l.FmUsername
 		}
@@ -348,7 +353,7 @@ func (b *Bot) crownsPage(ctx context.Context, a asker, target snowflake.ID, name
 		}
 		return b.board(crownsBoard(c), accent, controls...), true
 	}
-	return renderCrowns(c), true
+	return fitted(c.Site, func(s site) view { c.Site = s; return renderCrowns(c) }), true
 }
 
 const crownGold = 0xf5c542
@@ -368,6 +373,23 @@ func crownsPager(c crownsView) *discord.ActionRowComponent {
 	return &p
 }
 
+// member is a member's FmTracker name linked to their profile, or their server name without one.
+func (c crownsView) member(fmName, serverName string) string {
+	if fmName == "" {
+		return md(serverName, 24)
+	}
+	return c.Site.user(fmName, 24)
+}
+
+// whoLine is the target's mention and FmTracker name, linked to their profile.
+func (c crownsView) whoLine() string {
+	line := "<@" + c.Target.String() + ">"
+	if c.FmName != "" {
+		line += " " + c.Site.user(c.FmName, 32)
+	}
+	return line
+}
+
 func renderCrowns(c crownsView) view {
 	who := md(c.Name, 40)
 	if who == "" {
@@ -375,8 +397,8 @@ func renderCrowns(c crownsView) view {
 	}
 	pages := max(1, (len(c.Crowns)+crownsPerPage-1)/crownsPerPage)
 	page := min(c.Page, pages)
-	parts := []discord.ContainerSubComponent{discord.NewTextDisplay(fmt.Sprintf("-# 👑 Crowns · %s\n## %s · %s\n-# artists they play more than anyone else here, with at least %d plays",
-		md(c.Scope, 60), who, plural(len(c.Crowns), "crown"), crownMinPlays))}
+	parts := []discord.ContainerSubComponent{discord.NewTextDisplay(fmt.Sprintf("-# 👑 Crowns · %s\n## %s · %s\n-# %s · artists they play more than anyone else here, with at least %d plays",
+		md(c.Scope, 60), who, plural(len(c.Crowns), "crown"), c.whoLine(), crownMinPlays))}
 	parts = append(parts, discord.NewSmallSeparator())
 
 	var lines []string
@@ -384,9 +406,9 @@ func renderCrowns(c crownsView) view {
 	for i, cr := range c.Crowns[from:min(from+crownsPerPage, len(c.Crowns))] {
 		lead := "unchallenged"
 		if cr.Next != "" {
-			lead = fmt.Sprintf("ahead of **%s** by %s", md(cr.Next, 24), num(cr.Plays-cr.NextPlays))
+			lead = fmt.Sprintf("ahead of %s by %s", c.member(cr.NextFm, cr.Next), num(cr.Plays-cr.NextPlays))
 		}
-		lines = append(lines, fmt.Sprintf("`%d` **%s** · %s · %s", from+i+1, md(cr.Artist, 50), plural(cr.Plays, "play"), lead))
+		lines = append(lines, fmt.Sprintf("`%d` **%s** · %s · %s", from+i+1, c.Site.item(kindArtist, cr.ArtistID, cr.Artist, 50), plural(cr.Plays, "play"), lead))
 	}
 	switch {
 	case c.Private:
@@ -399,11 +421,11 @@ func renderCrowns(c crownsView) view {
 	if len(c.Holders) > 0 {
 		var top []string
 		for i, h := range c.Holders[:min(5, len(c.Holders))] {
-			name := md(h.Name, 24)
+			name := c.member(h.FmName, h.Name)
 			if h.UserID == c.Target.String() {
-				name = "__" + name + "__"
+				name = "**" + name + "**"
 			}
-			top = append(top, fmt.Sprintf("%s %s · %s", rankMark(i+1), name, num(h.Crowns)))
+			top = append(top, fmt.Sprintf("%s <@%s> %s · %s", rankMark(i+1), h.UserID, name, num(h.Crowns)))
 		}
 		parts = append(parts, discord.NewSmallSeparator(), discord.NewTextDisplay("**Most crowns here**\n"+strings.Join(top, "\n")))
 	}

@@ -279,8 +279,8 @@ LIMIT sqlc.arg(lim) OFFSET sqlc.arg(off);
 -- name: GuildCrowns :many
 -- Each artist's two members with the most plays, among those with at least min_plays: the crown
 -- holder (place 1) and who comes next. Ties go to the lower Discord ID.
-SELECT item_id, name, discord_user_id, display_name, plays, place FROM (
-    SELECT p.item_id, i.name, p.discord_user_id, g.display_name, p.plays,
+SELECT item_id, name, discord_user_id, display_name, fm_username, plays, place FROM (
+    SELECT p.item_id, i.name, p.discord_user_id, g.display_name, l.fm_username, p.plays,
         row_number() OVER (PARTITION BY p.item_id ORDER BY p.plays DESC, p.discord_user_id) AS place
     FROM guild_users g
     JOIN links l ON l.discord_user_id = g.discord_user_id AND NOT l.is_private

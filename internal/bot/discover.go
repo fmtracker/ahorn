@@ -65,6 +65,7 @@ func (b *Bot) onRecommendPick(data discord.SelectMenuInteractionData, e *handler
 }
 
 type recommendView struct {
+	Site     site
 	Username string
 	Kind     kind // artist or track
 	Items    []fmtracker.Recommendation
@@ -84,7 +85,7 @@ func (b *Bot) recommend(ctx context.Context, link store.Link, k fmtracker.Recomm
 	if err != nil {
 		return b.apiFailure(ctx, rd, link.FmUsername, err), false
 	}
-	r := recommendView{Username: link.FmUsername, Kind: kindArtist, Items: recs.Items, Ready: recs.Status != fmtracker.RecommendationsNotEnoughData}
+	r := recommendView{Site: b.site, Username: link.FmUsername, Kind: kindArtist, Items: recs.Items, Ready: recs.Status != fmtracker.RecommendationsNotEnoughData}
 	if k == fmtracker.RecommendTracks {
 		r.Kind = kindTrack
 	}
@@ -92,7 +93,7 @@ func (b *Bot) recommend(ctx context.Context, link store.Link, k fmtracker.Recomm
 		first := r.Items[0].Item
 		r.Cover = b.topCover(ctx, r.Kind, fmtracker.TopItem{ID: first.ID, Name: first.Name, Artist: first.Artist})
 	}
-	return renderRecommend(r), true
+	return fitted(r.Site, func(s site) view { r.Site = s; return renderRecommend(r) }), true
 }
 
 func renderRecommend(r recommendView) view {
@@ -106,7 +107,7 @@ func renderRecommend(r recommendView) view {
 	var options []discord.StringSelectMenuOption
 	for i, rec := range r.Items {
 		it := rec.Item
-		name, label := "**"+md(it.Name, 60)+"**", it.Name
+		name, label := "**"+r.Site.item(r.Kind, it.ID, it.Name, 60)+"**", it.Name
 		if it.Artist != "" {
 			name += " — " + md(it.Artist, 40)
 			label += " — " + it.Artist
@@ -180,7 +181,7 @@ func (b *Bot) neighbours(ctx context.Context, link store.Link, asImage bool) (vi
 		}
 		return b.board(neighboursBoard(link.FmUsername, out), colorBrand, controls...), true
 	}
-	return renderNeighbours(link.FmUsername, out), true
+	return fitted(b.site, func(s site) view { return renderNeighbours(s, link.FmUsername, out) }), true
 }
 
 // publicLink is a link to femme user name with a public profile, or nil. Who it belongs to on
@@ -198,12 +199,12 @@ func (b *Bot) publicLink(ctx context.Context, name string) *store.Link {
 	return nil
 }
 
-func renderNeighbours(user string, list []neighbour) view {
-	parts := []discord.ContainerSubComponent{discord.NewTextDisplay(fmt.Sprintf("-# 🧭 Neighbours · %s\n## Closest taste on FmTracker\n-# over the last year", md(user, 40)))}
+func renderNeighbours(s site, user string, list []neighbour) view {
+	parts := []discord.ContainerSubComponent{discord.NewTextDisplay(fmt.Sprintf("-# 🧭 Neighbours · %s\n## Closest taste on FmTracker\n-# over the last year", s.user(user, 40)))}
 	parts = append(parts, discord.NewSmallSeparator())
 	var lines []string
 	for i, n := range list {
-		line := fmt.Sprintf("%s **%s** · %.0f%%", rankMark(i+1), md(n.Username, 32), n.SharedTaste)
+		line := fmt.Sprintf("%s **%s** · %.0f%%", rankMark(i+1), s.user(n.Username, 32), n.SharedTaste)
 		if n.OnAhorn {
 			line += " · on ahorn"
 		}
