@@ -51,12 +51,15 @@ func (b *Bot) cover(ctx context.Context, artist fmtracker.Named, album *fmtracke
 	return withAlt(cv, alt)
 }
 
+// maxAltText is Discord's limit for media descriptions; femme allows longer names.
+const maxAltText = 1024
+
 func withAlt(cv *cover, alt string) *cover {
 	if cv == nil {
 		return nil
 	}
 	copied := *cv
-	copied.Alt = alt
+	copied.Alt = clip(alt, maxAltText)
 	return &copied
 }
 

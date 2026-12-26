@@ -124,6 +124,21 @@ func (b *Bot) guildName(ctx context.Context, rst rest.Rest, guildID snowflake.ID
 	return name
 }
 
+// Housekeep prunes remembered sightings and server names until ctx is done. main runs it in every
+// process, so memory stays bounded with the indexer off too.
+func (b *Bot) Housekeep(ctx context.Context) {
+	t := time.NewTicker(seenEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			b.pruneSeen()
+		}
+	}
+}
+
 // pruneSeen forgets sightings old enough to be written again anyway, and expired server names.
 func (b *Bot) pruneSeen() {
 	b.seenMu.Lock()

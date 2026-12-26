@@ -41,6 +41,10 @@ func (b *Bot) onUpdate(_ discord.SlashCommandInteractionData, e *handler.Command
 	switch {
 	case errors.Is(err, errBusy):
 		return edit(e, notice(colorMuted, "Already updating", "Your plays are being indexed right now. Try again in a minute.", ""))
+	case errors.Is(err, errRevoked):
+		return edit(e, revokedCard)
+	case errors.Is(err, errLinkChanged):
+		return edit(e, notice(colorMuted, "Your link changed", "Your account was unlinked or linked again while updating. Run `/update` again if you need to.", ""))
 	case err != nil:
 		b.Log.Warn("update index", "user", link.DiscordUserID, "err", err)
 		return edit(e, b.apiFailure(ctx, reader{api: b.API.WithToken(link.AccessToken), owner: e.User().ID, token: link.AccessToken}, link.FmUsername, err))

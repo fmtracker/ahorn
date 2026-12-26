@@ -41,13 +41,13 @@ func TestLinkLifecycle(t *testing.T) {
 	}
 
 	// A stale token must not remove the newer link.
-	if err := s.DeleteLinkWithToken(ctx, store.DeleteLinkWithTokenParams{DiscordUserID: "123", AccessToken: "tok"}); err != nil {
+	if _, err := s.DeleteLinkWithToken(ctx, store.DeleteLinkWithTokenParams{DiscordUserID: "123", AccessToken: "tok"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.GetLink(ctx, "123"); err != nil {
 		t.Fatalf("stale delete removed the link: %v", err)
 	}
-	if err := s.DeleteLinkWithToken(ctx, store.DeleteLinkWithTokenParams{DiscordUserID: "123", AccessToken: "tok2"}); err != nil {
+	if _, err := s.DeleteLinkWithToken(ctx, store.DeleteLinkWithTokenParams{DiscordUserID: "123", AccessToken: "tok2"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.GetLink(ctx, "123"); !errors.Is(err, store.ErrNotFound) {

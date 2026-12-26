@@ -13,12 +13,14 @@ ON CONFLICT (discord_user_id) DO UPDATE SET
     indexed_at = 0,
     updated_at = 0,
     cursor_at = 0,
-    cursor_id = 0;
+    cursor_id = 0,
+    index_failures = 0,
+    retry_at = 0;
 
 -- name: DeleteLink :exec
 DELETE FROM links WHERE discord_user_id = $1;
 
--- name: DeleteLinkWithToken :exec
+-- name: DeleteLinkWithToken :execrows
 -- Removes a link only if it still holds the given token, so a revoked token
 -- never deletes a link the user made again in the meantime.
 DELETE FROM links WHERE discord_user_id = $1 AND access_token = $2;
@@ -26,28 +28,42 @@ DELETE FROM links WHERE discord_user_id = $1 AND access_token = $2;
 -- Index upkeep.
 
 -- name: LinksDueFull :many
--- Links never indexed or last rebuilt before the given time, oldest first.
-SELECT * FROM links WHERE indexed_at < sqlc.arg(before) ORDER BY indexed_at LIMIT sqlc.arg(lim);
+-- Links never indexed or last rebuilt before the given time, oldest first, skipping those backing
+-- off after failures.
+SELECT * FROM links WHERE indexed_at < sqlc.arg(before) AND retry_at <= sqlc.arg(now)
+ORDER BY indexed_at, discord_user_id LIMIT sqlc.arg(lim);
 
 -- name: LinksDueUpdate :many
-SELECT * FROM links WHERE indexed_at > 0 AND updated_at < sqlc.arg(before) ORDER BY updated_at LIMIT sqlc.arg(lim);
+SELECT * FROM links WHERE indexed_at > 0 AND updated_at < sqlc.arg(before) AND retry_at <= sqlc.arg(now)
+ORDER BY updated_at, discord_user_id LIMIT sqlc.arg(lim);
+
+-- name: IndexFailed :exec
+-- Counts a failed index job and keeps the link out of the queue until retry_at.
+UPDATE links SET index_failures = index_failures + 1, retry_at = sqlc.arg(retry_at)
+WHERE discord_user_id = sqlc.arg(discord_user_id) AND access_token = sqlc.arg(access_token);
 
 -- name: SetIndexed :execrows
 UPDATE links SET indexed_at = sqlc.arg(indexed_at), updated_at = sqlc.arg(indexed_at),
     cursor_at = sqlc.arg(cursor_at), cursor_id = sqlc.arg(cursor_id), is_private = sqlc.arg(is_private),
-    play_total = sqlc.arg(play_total)
+    play_total = sqlc.arg(play_total), index_failures = 0, retry_at = 0
 WHERE discord_user_id = sqlc.arg(discord_user_id) AND access_token = sqlc.arg(access_token);
 
 -- name: AdvanceCursor :execrows
 -- Compare and swap, so two processes updating one user cannot both count the same plays, and an
 -- update for a link that was replaced meanwhile counts nothing.
 UPDATE links SET cursor_at = sqlc.arg(new_at), cursor_id = sqlc.arg(new_id), updated_at = sqlc.arg(updated_at),
-    play_total = play_total + sqlc.arg(added)
+    play_total = play_total + sqlc.arg(added), index_failures = 0, retry_at = 0
 WHERE discord_user_id = sqlc.arg(discord_user_id) AND access_token = sqlc.arg(access_token)
   AND cursor_at = sqlc.arg(old_at) AND cursor_id = sqlc.arg(old_id);
 
 -- name: TouchUpdated :exec
-UPDATE links SET updated_at = $2 WHERE discord_user_id = $1;
+UPDATE links SET updated_at = $2, index_failures = 0, retry_at = 0 WHERE discord_user_id = $1;
+
+-- name: SetPrivate :exec
+-- femme's privacy setting, checked on every update so a profile made private leaves other
+-- people's lists right away rather than at the next rebuild.
+UPDATE links SET is_private = sqlc.arg(is_private)
+WHERE discord_user_id = sqlc.arg(discord_user_id) AND access_token = sqlc.arg(access_token) AND is_private <> sqlc.arg(is_private);
 
 -- name: DeletePlays :exec
 DELETE FROM plays WHERE discord_user_id = $1;
@@ -184,7 +200,9 @@ SELECT count(*) AS links,
     count(*) FILTER (WHERE indexed_at > 0 AND indexed_at < sqlc.arg(full_before)) AS due_full,
     count(*) FILTER (WHERE indexed_at > 0 AND updated_at < sqlc.arg(update_before)) AS due_update,
     count(*) FILTER (WHERE is_private) AS private,
-    coalesce(min(indexed_at) FILTER (WHERE indexed_at > 0), 0)::bigint AS oldest_index,
+    count(*) FILTER (WHERE retry_at > sqlc.arg(now)) AS backing_off,
+    -- 1 is a queued rebuild, not a time.
+    coalesce(min(indexed_at) FILTER (WHERE indexed_at > 1), 0)::bigint AS oldest_index,
     coalesce(sum(play_total), 0)::bigint AS plays
 FROM links;
 
@@ -203,14 +221,18 @@ SELECT count(*) FROM guild_users WHERE discord_user_id = $1;
 
 -- name: QueueRebuild :execrows
 -- Makes an indexed link due for a full rebuild while it stays usable; see 0003_rebuild_uncapped.sql.
-UPDATE links SET indexed_at = 1 WHERE discord_user_id = $1 AND indexed_at > 0;
+-- A queued link is tried at once, even while backing off.
+UPDATE links SET indexed_at = 1, retry_at = 0 WHERE discord_user_id = $1 AND indexed_at > 0;
 
 -- name: QueueRebuildAll :execrows
-UPDATE links SET indexed_at = 1 WHERE indexed_at > 0;
+UPDATE links SET indexed_at = 1, retry_at = 0 WHERE indexed_at > 0;
 
 -- name: ResetLinkIndex :exec
--- With DeletePlays: the link counts as never indexed, so the next command waits for a first index.
-UPDATE links SET indexed_at = 0, updated_at = 0, cursor_at = 0, cursor_id = 0, play_total = 0 WHERE discord_user_id = $1;
+-- Before DeletePlays, in the same transaction: index writers lock the link row before plays.
+-- The link then counts as never indexed, so the next command waits for a first index.
+UPDATE links SET indexed_at = 0, updated_at = 0, cursor_at = 0, cursor_id = 0, play_total = 0,
+    index_failures = 0, retry_at = 0
+WHERE discord_user_id = $1;
 
 -- name: ForgetUserGuilds :execrows
 DELETE FROM guild_users WHERE discord_user_id = $1;
@@ -226,9 +248,45 @@ GROUP BY guild_id ORDER BY members DESC, guild_id LIMIT sqlc.arg(lim);
 DELETE FROM guild_users WHERE guild_id = $1;
 
 -- name: PruneItems :execrows
--- Names nobody's index counts anymore.
+-- Names nobody's index counts anymore. Only through Store.PruneUnusedItems, which locks out index
+-- writes while it runs.
 DELETE FROM items i WHERE NOT EXISTS (SELECT 1 FROM plays p WHERE p.kind = i.kind AND p.item_id = i.id);
 
 -- name: PruneGuildUsers :execrows
 -- Sightings of people with no link; they are recorded again when they next use ahorn there.
 DELETE FROM guild_users g WHERE NOT EXISTS (SELECT 1 FROM links l WHERE l.discord_user_id = g.discord_user_id);
+
+-- Server charts, from the index of a server's members. Private profiles never count.
+
+-- name: GuildMembers :one
+-- How many members of a server ahorn knows the plays of.
+SELECT count(*) FROM guild_users g
+JOIN links l ON l.discord_user_id = g.discord_user_id AND NOT l.is_private AND l.indexed_at > 0
+WHERE g.guild_id = $1;
+
+-- name: GuildTop :many
+-- The most played artists, albums or tracks among a server's members.
+SELECT i.id, i.name, i.artist, sum(p.plays)::bigint AS plays, count(*) AS listeners
+FROM guild_users g
+JOIN links l ON l.discord_user_id = g.discord_user_id AND NOT l.is_private
+JOIN plays p ON p.discord_user_id = g.discord_user_id AND p.kind = sqlc.arg(kind)
+JOIN items i ON i.kind = p.kind AND i.id = p.item_id
+WHERE g.guild_id = sqlc.arg(guild_id)
+GROUP BY i.id, i.name, i.artist
+ORDER BY plays DESC, i.id
+LIMIT sqlc.arg(lim) OFFSET sqlc.arg(off);
+
+-- name: GuildCrowns :many
+-- Each artist's two members with the most plays, among those with at least min_plays: the crown
+-- holder (place 1) and who comes next. Ties go to the lower Discord ID.
+SELECT item_id, name, discord_user_id, display_name, plays, place FROM (
+    SELECT p.item_id, i.name, p.discord_user_id, g.display_name, p.plays,
+        row_number() OVER (PARTITION BY p.item_id ORDER BY p.plays DESC, p.discord_user_id) AS place
+    FROM guild_users g
+    JOIN links l ON l.discord_user_id = g.discord_user_id AND NOT l.is_private
+    JOIN plays p ON p.discord_user_id = g.discord_user_id AND p.kind = 0 AND p.plays >= sqlc.arg(min_plays)
+    JOIN items i ON i.kind = 0 AND i.id = p.item_id
+    WHERE g.guild_id = sqlc.arg(guild_id)
+) ranked
+WHERE place <= 2
+ORDER BY item_id, place;

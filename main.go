@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -78,6 +79,16 @@ func newLogger() (*slog.Logger, *slog.LevelVar) {
 		return slog.New(slog.NewJSONHandler(os.Stderr, opts)), level
 	}
 	return slog.New(slog.NewTextHandler(os.Stderr, opts)), level
+}
+
+// withoutUserinfo is a URL fit for showing: any user and password in it are dropped.
+func withoutUserinfo(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(unparsable URL)"
+	}
+	u.User = nil
+	return u.String()
 }
 
 // devIDs reads AHORN_DEV_IDS, the Discord user IDs allowed to use /dev: "123,456".
@@ -191,7 +202,7 @@ func run(log *slog.Logger, level *slog.LevelVar) error {
 
 	app := ahornbot.New(ctx, api, clientID, st, log)
 	app.DevIDs, app.LogLevel, app.Shutdown = devs, level, stop
-	app.APIURL, app.CommandGuilds, app.IndexerOn = apiURL, guildIDs, indexer
+	app.APIURL, app.CommandGuilds, app.IndexerOn = withoutUserinfo(apiURL), guildIDs, indexer
 	r := handler.New()
 	app.Register(r)
 
@@ -222,6 +233,7 @@ func run(log *slog.Logger, level *slog.LevelVar) error {
 
 	// The play index behind Who Knows. With several processes on one database, AHORN_INDEXER=0
 	// leaves the work to the others; running it in more than one is safe, only redundant.
+	go app.Housekeep(ctx)
 	indexed := make(chan struct{})
 	if indexer {
 		go func() {
@@ -232,7 +244,7 @@ func run(log *slog.Logger, level *slog.LevelVar) error {
 		close(indexed)
 	}
 
-	log.Info("starting", "api", apiURL, "db", st.Describe(), "devs", len(devs))
+	log.Info("starting", "api", withoutUserinfo(apiURL), "db", st.Describe(), "devs", len(devs))
 	if err := client.OpenShardManager(ctx); err != nil {
 		return fmt.Errorf("open shards: %w", err)
 	}

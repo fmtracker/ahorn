@@ -11,6 +11,8 @@ import (
 	"github.com/disgoorg/disgo/handler"
 	"github.com/disgoorg/snowflake/v2"
 	fmtracker "github.com/fmtracker/libgo"
+	"golang.org/x/text/language"
+	"golang.org/x/text/language/display"
 
 	"github.com/elisiei/ahorn/internal/store"
 )
@@ -65,7 +67,7 @@ func (b *Bot) onTop(d discord.SlashCommandInteractionData, e *handler.CommandEve
 	if err := e.DeferCreateMessage(false); err != nil {
 		return err
 	}
-	k := kindOf(strings.TrimSuffix(*d.SubCommandName, "s"))
+	k := topKindOf(*d.SubCommandName)
 	v, ok := b.topPage(e.Ctx, e.User().ID, target.ID, link, k, periodOf(d.String("period")), 1)
 	if !ok {
 		return failPublic(e, v)
@@ -116,7 +118,7 @@ func (b *Bot) flipTop(e *handler.ComponentEvent, ownerVar string, p period, page
 	if err != nil {
 		return err
 	}
-	v, ok := b.topPage(e.Ctx, owner, target, link, kindOf(e.Vars["kind"]), p, page)
+	v, ok := b.topPage(e.Ctx, owner, target, link, topKindOf(e.Vars["kind"]), p, page)
 	if !ok && !opened {
 		_, err := e.CreateFollowupMessage(v.create(true))
 		return err
@@ -175,17 +177,31 @@ func (b *Bot) topCover(ctx context.Context, k kind, first fmtracker.TopItem) *co
 		return b.cover(ctx, fmtracker.Named{ID: first.ID, Name: first.Name}, nil)
 	case kindAlbum:
 		return b.cover(ctx, fmtracker.Named{Name: first.Artist}, &fmtracker.Titled{ID: first.ID, Title: first.Name})
-	default:
+	case kindTrack:
 		if info, err := b.catalog(ctx, item{Kind: kindTrack, ID: first.ID}); err == nil {
 			return b.cover(ctx, info.Artist, nil)
 		}
-		return nil
 	}
+	return nil // genres, countries and years have no art
+}
+
+// topName is how an entry of a top list reads: a country with its flag and English name, the
+// others by their name.
+func topName(k kind, it fmtracker.TopItem) string {
+	if k != kindCountry {
+		return md(it.Name, 60)
+	}
+	name := it.Name
+	if region, err := language.ParseRegion(it.Name); err == nil {
+		if n := display.English.Regions().Name(region); n != "" {
+			name = n
+		}
+	}
+	return strings.TrimSpace(flag(it.Name) + " " + md(name, 60))
 }
 
 func renderTop(t topView) view {
-	what := map[kind]string{kindArtist: "artists", kindAlbum: "albums", kindTrack: "tracks"}[t.Kind]
-	head := fmt.Sprintf("-# %s Top %s · %s", kindIcon[t.Kind], what, strings.ToLower(t.Period.Label))
+	head := fmt.Sprintf("-# %s Top %s · %s", kindIcon[t.Kind], t.Kind.plural(), strings.ToLower(t.Period.Label))
 	parts := section(t.Cover, head, "## "+md(t.Username, 40), fmt.Sprintf("-# page %d", t.Page))
 	parts = append(parts, discord.NewSmallSeparator())
 
@@ -199,7 +215,7 @@ func renderTop(t topView) view {
 		lines := make([]string, len(t.Items))
 		for i, it := range t.Items {
 			n := (t.Page-1)*topPageSize + i + 1
-			name := "**" + md(it.Name, 60) + "**"
+			name := "**" + topName(t.Kind, it) + "**"
 			if it.Artist != "" {
 				name += " — " + md(it.Artist, 40)
 			}

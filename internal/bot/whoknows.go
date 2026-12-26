@@ -19,15 +19,24 @@ import (
 
 const whoKnowsShown = 15
 
+// kindOf reads an artist, album or track kind, the kinds the index counts; anything else is an
+// artist, so a crafted custom ID cannot ask Who Knows about a genre.
 func kindOf(name string) kind {
-	switch name {
-	case "album":
-		return kindAlbum
-	case "track":
-		return kindTrack
-	default:
-		return kindArtist
+	if k := topKindOf(name); k <= kindTrack {
+		return k
 	}
+	return kindArtist
+}
+
+// topKindOf reads any kind a top list ranks, by its name, singular or plural; anything else is
+// an artist.
+func topKindOf(name string) kind {
+	for k := kindArtist; k <= kindYear; k++ {
+		if name == k.String() || name == k.plural() {
+			return k
+		}
+	}
+	return kindArtist
 }
 
 // asker is who asks and where: what a view needs from an interaction.
@@ -239,7 +248,7 @@ func (b *Bot) indexFailure(err error) view {
 	return errorCard("Something went wrong", "Try again in a moment.")
 }
 
-var kindIcon = [...]string{kindArtist: "🎤", kindAlbum: "💿", kindTrack: "🎵"}
+var kindIcon = [...]string{kindArtist: "🎤", kindAlbum: "💿", kindTrack: "🎵", kindGenre: "🏷️", kindCountry: "🗺️", kindYear: "📅"}
 
 // itemHeading is the title lines of an item: its name, then its artist for albums and tracks.
 func itemHeading(it item) []string {

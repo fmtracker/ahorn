@@ -2,10 +2,13 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
@@ -174,14 +177,20 @@ func TestBotStatsHidesWhereItRuns(t *testing.T) {
 
 func TestDevActions(t *testing.T) {
 	ctx := context.Background()
-	b, _ := devBot(t)
+	b, fc := devBot(t)
 	l := link(t, b, "1", "alice", "tok-alice-0123456789")
 	if err := b.fullIndex(ctx, l); err != nil {
 		t.Fatal(err)
 	}
+	link(t, b, "2", "bob", "tok-bob-0123456789")
 	if err := b.Store.SeeGuildUser(ctx, store.SeeGuildUserParams{GuildID: "900", DiscordUserID: "1", DisplayName: "Alice", SeenAt: 1}); err != nil {
 		t.Fatal(err)
 	}
+	if err := b.Store.SeeGuildUser(ctx, store.SeeGuildUserParams{GuildID: "900", DiscordUserID: "77", DisplayName: "Nobody", SeenAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	b.seen[sighting{900, 1}] = time.Now()
+	b.seen[sighting{900, 77}] = time.Now()
 	act := func(action, arg string) *flash {
 		t.Helper()
 		_, _, f := b.devAct(ctx, nil, action, arg)
@@ -202,27 +211,48 @@ func TestDevActions(t *testing.T) {
 	if f := act("rebuild", "1"); !f.ok || get().IndexedAt <= 1 {
 		t.Fatalf("rebuild: %v", f)
 	}
-	if f := act("wipe", "1"); !f.ok || get().IndexedAt != 0 || plays(t, b, "1", kindArtist, 7) != 0 {
+	if f := act("wipe", "1"); !f.ok {
 		t.Fatalf("wipe: %v", f)
 	}
-	if f := act("queueall", "-"); !f.ok {
+	if w := get(); w.IndexedAt != 0 || w.UpdatedAt != 0 || w.CursorAt != 0 || w.CursorID != 0 || w.PlayTotal != 0 || plays(t, b, "1", kindArtist, 7) != 0 {
+		t.Fatalf("wipe left %+v and %d plays", w, plays(t, b, "1", kindArtist, 7))
+	}
+	if f := act("rebuild", "1"); !f.ok {
+		t.Fatalf("rebuild after wipe: %v", f)
+	}
+	// bob was never indexed: only alice is queued.
+	if f := act("queueall", "-"); !f.ok || !strings.Contains(f.text, "1 link") {
 		t.Fatalf("queueall: %v", f)
 	}
 	if f := act("forget", "1"); !f.ok || !strings.Contains(f.text, "1 server") {
 		t.Fatalf("forget: %v", f)
 	}
-	if f := act("prune-guilds", "-"); !f.ok {
-		t.Fatalf("prune guilds: %v", f)
+	if _, ok := b.seen[sighting{900, 1}]; ok {
+		t.Fatal("forget kept the remembered sighting")
 	}
-	if f := act("prune-items", "-"); !f.ok || !strings.Contains(f.text, "unused name") {
+	if f := act("prune-guilds", "-"); !f.ok || !strings.Contains(f.text, "1 sighting") || len(b.seen) != 0 {
+		t.Fatalf("prune guilds: %v, %d remembered", f, len(b.seen))
+	}
+	// Architects is counted; a name nobody counts goes.
+	if err := upsertItems(ctx, b.Store.Queries, []itemRow{{itemKey{kindArtist, 99}, "Unplayed", ""}}); err != nil {
+		t.Fatal(err)
+	}
+	if f := act("prune-items", "-"); !f.ok || !strings.Contains(f.text, "1 unused name") {
 		t.Fatalf("prune items: %v", f)
 	}
-	b.reads.Set("x", 1, 1<<40)
+	if _, err := b.Store.GetItem(ctx, store.GetItemParams{Kind: int16(kindArtist), ID: 7}); err != nil {
+		t.Fatalf("prune deleted a counted name: %v", err)
+	}
+	b.reads.Set("x", 1, time.Hour)
 	if f := act("clear-all", "-"); !f.ok || b.reads.Len() != 0 {
 		t.Fatalf("clear: %v", f)
 	}
 	if act("pause", "-"); !b.ops.indexPaused.Load() {
 		t.Fatal("pause did not pause")
+	}
+	b.IndexerOn = true
+	if f := act("kick", "-"); f.ok {
+		t.Fatal("kick claimed a pass while paused")
 	}
 	b.indexDue(ctx) // paused: no pass
 	if b.ops.passEnded.Load() != 0 {
@@ -234,30 +264,111 @@ func TestDevActions(t *testing.T) {
 	if f := act("shutdown", "-"); f.ok {
 		t.Fatal("shutdown without a Shutdown func claimed to work")
 	}
-	if f := act("unlink", "1"); !f.ok {
+	if f := act("cancel-login", "1"); f.ok {
+		t.Fatal("cancelled a sign-in that was not there")
+	}
+	if f := act("unlink", "1"); !f.ok || !strings.Contains(f.text, "revoked") {
 		t.Fatalf("unlink: %v", f)
 	}
 	if _, err := b.Store.GetLink(ctx, "1"); err == nil {
 		t.Fatal("unlink kept the link")
 	}
-	for _, bad := range [][2]string{{"wipe", "-"}, {"wipe", "x"}, {"rebuild", "0"}, {"gc", "1"}, {"nope", "-"}} {
+	fc.mu.Lock()
+	revoked := fc.revoked["tok-alice-0123456789"]
+	fc.mu.Unlock()
+	if !revoked {
+		t.Fatal("unlink did not revoke the token")
+	}
+	for _, bad := range [][2]string{{"wipe", "-"}, {"wipe", "x"}, {"rebuild", "0"}, {"gc", "1"}, {"nope", "-"}, {"unlink", "1"}} {
 		if f := act(bad[0], bad[1]); f.ok {
 			t.Errorf("%s/%s was accepted", bad[0], bad[1])
 		}
 	}
 }
 
+// Both writers lock the link row before plays, so a wipe during a rebuild waits for it instead of
+// deadlocking with it.
+func TestWipeDuringARebuild(t *testing.T) {
+	ctx := context.Background()
+	b, _ := devBot(t)
+	l := link(t, b, "1", "alice", "tok-alice-0123456789")
+	if err := b.fullIndex(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	l, _ = b.Store.GetLink(ctx, "1")
+	locked, wiped := make(chan struct{}), make(chan *flash, 1)
+	err := b.Store.Tx(ctx, func(q *store.Queries) error {
+		// A rebuild's transaction: the link row first...
+		if _, err := q.SetIndexed(ctx, store.SetIndexedParams{IndexedAt: time.Now().Unix(), DiscordUserID: "1", AccessToken: l.AccessToken}); err != nil {
+			return err
+		}
+		close(locked)
+		go func() { _, _, f := b.devAct(ctx, nil, "wipe", "1"); wiped <- f }()
+		time.Sleep(200 * time.Millisecond) // the wipe is waiting now
+		// ...then plays.
+		return q.DeletePlays(ctx, "1")
+	})
+	<-locked
+	if err != nil {
+		t.Fatalf("rebuild transaction: %v", err)
+	}
+	if f := <-wiped; !f.ok {
+		t.Fatalf("wipe: %s", f.text)
+	}
+}
+
+// A prune running while an index write counts a name again keeps that name.
+func TestPruneDuringAnIndexWrite(t *testing.T) {
+	ctx := context.Background()
+	b, _ := devBot(t)
+	link(t, b, "1", "alice", "tok-alice-0123456789")
+	row := []itemRow{{itemKey{kindArtist, 99}, "Comeback", ""}}
+	if err := upsertItems(ctx, b.Store.Queries, row); err != nil { // named, counted by nobody yet
+		t.Fatal(err)
+	}
+	pruned := make(chan error, 1)
+	err := b.Store.Tx(ctx, func(q *store.Queries) error {
+		// An update counting it again, as updateIndex writes: items, then plays.
+		if err := upsertItems(ctx, q, row); err != nil {
+			return err
+		}
+		if err := q.AddPlays(ctx, store.AddPlaysParams{DiscordUserID: "1", Kinds: []int16{int16(kindArtist)}, ItemIds: []int64{99}, Counts: []int64{1}}); err != nil {
+			return err
+		}
+		go func() { _, err := b.Store.PruneUnusedItems(ctx); pruned <- err }()
+		time.Sleep(200 * time.Millisecond)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-pruned; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Store.GetItem(ctx, store.GetItemParams{Kind: int16(kindArtist), ID: 99}); err != nil {
+		t.Fatalf("prune deleted a name counted meanwhile: %v", err)
+	}
+}
+
 // dispatch runs a raw interaction through the router and returns what it answered with.
-func dispatch(t *testing.T, r *handler.Mux, raw string) []discord.InteractionResponseData {
+type answer struct {
+	Type discord.InteractionResponseType
+	Data discord.InteractionResponseData
+}
+
+func dispatch(t *testing.T, r *handler.Mux, raw string) []answer {
 	t.Helper()
 	i, err := discord.UnmarshalInteraction([]byte(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got []discord.InteractionResponseData
+	var mu sync.Mutex
+	var got []answer
 	r.OnEvent(&events.InteractionCreate{GenericEvent: events.NewGenericEvent(nil, 0, 0), Interaction: i,
-		Respond: func(_ discord.InteractionResponseType, d discord.InteractionResponseData, _ ...rest.RequestOpt) error {
-			got = append(got, d)
+		Respond: func(rt discord.InteractionResponseType, d discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, answer{rt, d})
 			return nil
 		}})
 	return got
@@ -268,50 +379,206 @@ func interactionJSON(user, kind, data string) string {
 		"user":{"id":"%s","username":"u","discriminator":"0"},"data":%s,"locale":"en-US","entitlements":[],"authorizing_integration_owners":{}}`, kind, user, data)
 }
 
-func TestDevGateAndMaintenance(t *testing.T) {
+func command(name string) string { return fmt.Sprintf(`{"id":"9","name":"%s","type":1}`, name) }
+
+func clicked(id string) string { return fmt.Sprintf(`{"custom_id":"%s","component_type":2}`, id) }
+
+func picked(id string, menu int, value string) string {
+	return fmt.Sprintf(`{"custom_id":"%s","component_type":%d,"values":["%s"]}`, id, menu, value)
+}
+
+func submitted(id, field, value string) string {
+	return fmt.Sprintf(`{"custom_id":"%s","components":[{"type":18,"id":1,"component":{"type":4,"id":2,"custom_id":"%s","value":"%s"}}]}`, id, field, value)
+}
+
+// Every /dev route refuses everyone but developers, whatever the interaction.
+func TestDevGate(t *testing.T) {
+	ctx := context.Background()
+	b, _ := devBot(t)
+	link(t, b, "1", "alice", "tok-alice-0123456789")
+	r := handler.New()
+	b.Register(r)
+	for _, c := range []struct{ kind, data string }{
+		{"2", command("dev")},
+		{"3", clicked("/dev/p/home/-")},
+		{"3", clicked("/dev/p/user/1")},
+		{"3", clicked("/dev/ask/unlink/1")},
+		{"3", clicked("/dev/do/unlink/1")},
+		{"3", clicked("/dev/do/maint-off/-")},
+		{"3", clicked("/dev/find")},
+		{"3", clicked("/dev/maint")},
+		{"3", picked("/dev/nav", 3, "users")},
+		{"3", picked("/dev/user", 5, "1")},
+		{"3", picked("/dev/pick", 3, "1")},
+		{"3", picked("/dev/guild", 3, "900")},
+		{"3", picked("/dev/loglevel", 3, "DEBUG")},
+		{"5", submitted("/dev/m/find", "username", "alice")},
+		{"5", submitted("/dev/m/maint", "message", "locked out")},
+	} {
+		got := dispatch(t, r, interactionJSON("7", c.kind, c.data))
+		if body := rendered(t, got); len(got) != 1 || !strings.Contains(body, "for ahorn's developers") {
+			t.Errorf("a non-developer got through %s: %s", c.data, body)
+		}
+	}
+	if _, on := b.ops.maintenanceMessage(); on {
+		t.Fatal("a non-developer turned maintenance on")
+	}
+	if _, err := b.Store.GetLink(ctx, "1"); err != nil {
+		t.Fatal("a non-developer unlinked someone")
+	}
+	if got := rendered(t, dispatch(t, r, interactionJSON("42", "3", clicked("/dev/find")))); !strings.Contains(got, `"custom_id":"/dev/m/find"`) {
+		t.Errorf("the developer did not get the search modal: %s", got)
+	}
+	if got := rendered(t, dispatch(t, r, interactionJSON("42", "3", clicked("/dev/maint")))); !strings.Contains(got, `"custom_id":"/dev/m/maint"`) {
+		t.Errorf("the developer did not get the maintenance modal: %s", got)
+	}
+}
+
+func TestMaintenance(t *testing.T) {
 	b, _ := devBot(t)
 	r := handler.New()
 	b.Register(r)
-	button := `{"custom_id":"/dev/find","component_type":2}`
-	command := func(name string) string { return fmt.Sprintf(`{"id":"9","name":"%s","type":1}`, name) }
-
-	for _, raw := range []string{
-		interactionJSON("7", "3", button),
-		interactionJSON("7", "3", `{"custom_id":"/dev/do/wipe/1","component_type":2}`),
-		interactionJSON("7", "2", command("dev")),
+	b.ops.setMaintenance("Moving house\nback at noon")
+	since := b.ops.maintenanceSince.Load()
+	for _, c := range []struct{ kind, data string }{
+		{"2", command("fm")},
+		{"3", clicked("/botstats")},
+		{"5", submitted("/anything", "x", "y")},
 	} {
-		got := rendered(t, dispatch(t, r, raw))
-		if !strings.Contains(got, "for ahorn's developers") {
-			t.Errorf("a non-developer got through: %s", got)
+		got := rendered(t, dispatch(t, r, interactionJSON("7", c.kind, c.data)))
+		if !strings.Contains(got, "under maintenance") || !strings.Contains(got, `Moving house\nback at noon`) {
+			t.Errorf("maintenance let %s through: %s", c.data, got)
 		}
 	}
-	if got := rendered(t, dispatch(t, r, interactionJSON("42", "3", button))); !strings.Contains(got, `"custom_id":"/dev/m/find"`) {
-		t.Errorf("the developer did not get the search modal: %s", got)
-	}
-
-	b.ops.setMaintenance("Moving house")
-	if got := rendered(t, dispatch(t, r, interactionJSON("7", "2", command("fm")))); !strings.Contains(got, "under maintenance") || !strings.Contains(got, "Moving house") {
-		t.Errorf("maintenance let /fm through: %s", got)
+	auto := dispatch(t, r, interactionJSON("7", "4", `{"id":"9","name":"artist","type":1,"options":[{"name":"name","type":3,"value":"arc","focused":true}]}`))
+	if len(auto) != 1 || auto[0].Type != discord.InteractionResponseTypeAutocompleteResult {
+		t.Errorf("autocomplete during maintenance answered %v", auto)
 	}
 	if got := rendered(t, dispatch(t, r, interactionJSON("42", "2", command("fm")))); !strings.Contains(got, "Link FmTracker first") {
 		t.Errorf("maintenance turned the developer away: %s", got)
+	}
+	b.ops.setMaintenance("Edited")
+	if b.ops.maintenanceSince.Load() != since {
+		t.Error("editing the message moved \"on since\"")
 	}
 	b.ops.setMaintenance("")
 	if got := rendered(t, dispatch(t, r, interactionJSON("7", "2", command("fm")))); !strings.Contains(got, "Link FmTracker first") {
 		t.Errorf("after maintenance /fm is still refused: %s", got)
 	}
-	if uses, total := b.ops.topCommands(5); total != 4 || uses[0].Name != "/fm" || uses[0].Uses != 3 {
+	if uses, total := b.ops.topCommands(5); total != 3 || uses[0].Name != "/fm" || uses[0].Uses != 3 {
 		t.Errorf("counted %v, %d commands", uses, total)
 	}
 }
 
+// A handler that fails tells the user rather than leaving them without an answer.
+func TestFailuresAreAnswered(t *testing.T) {
+	b, _ := devBot(t)
+	r := handler.New()
+	b.Register(r)
+	got := rendered(t, dispatch(t, r, interactionJSON("7", "3", clicked("/top/x/y/artist/all/1"))))
+	if !strings.Contains(got, "Something went wrong") {
+		t.Fatalf("a failing button got %s", got)
+	}
+	if b.ops.failures.Load() != 1 {
+		t.Fatalf("failures = %d", b.ops.failures.Load())
+	}
+}
+
+// Links that keep failing back off instead of taking the queue's first places on every pass.
+func TestFailingLinksBackOff(t *testing.T) {
+	ctx := context.Background()
+	b, fc := devBot(t)
+	for i := range 4 {
+		tok := fmt.Sprintf("tok-broken-%d", i)
+		fc.mu.Lock()
+		fc.users[tok] = &fakeUser{name: fmt.Sprintf("broken%d", i), broken: true}
+		fc.mu.Unlock()
+		link(t, b, fmt.Sprint(i+1), fmt.Sprintf("broken%d", i), tok)
+	}
+	link(t, b, "5", "alice", "tok-alice-0123456789")
+	b.indexDue(ctx) // the four broken links come first and fail
+	for i := range 4 {
+		l, _ := b.Store.GetLink(ctx, fmt.Sprint(i+1))
+		if l.IndexFailures != 1 || l.RetryAt <= time.Now().Unix() {
+			t.Fatalf("broken link %d: %d failures, retry at %d", i+1, l.IndexFailures, l.RetryAt)
+		}
+	}
+	b.indexDue(ctx) // backing off, so alice gets her turn
+	if l, _ := b.Store.GetLink(ctx, "5"); l.IndexedAt <= 1 {
+		t.Fatal("a working link starved behind failing ones")
+	}
+	// Mended and due again, a link indexes and forgets its failures.
+	fc.mu.Lock()
+	fc.users["tok-broken-0"].broken = false
+	fc.mu.Unlock()
+	if err := b.Store.ResetLinkIndex(ctx, "1"); err != nil { // never indexed again, so it is due
+		t.Fatal(err)
+	}
+	b.indexDue(ctx)
+	if l, _ := b.Store.GetLink(ctx, "1"); l.IndexedAt <= 1 || l.IndexFailures != 0 || l.RetryAt != 0 {
+		t.Fatalf("mended link: %+v", l)
+	}
+	for _, c := range []struct {
+		failures int32
+		want     time.Duration
+	}{{0, time.Minute}, {1, 2 * time.Minute}, {5, 32 * time.Minute}, {9, retryMax}, {40, retryMax}} {
+		if got := retryDelay(c.failures); got != c.want {
+			t.Errorf("retryDelay(%d) = %s, want %s", c.failures, got, c.want)
+		}
+	}
+}
+
+// Making a profile private takes it out of other people's lists at the next update.
+func TestUpdateNoticesPrivacy(t *testing.T) {
+	ctx := context.Background()
+	b, fc := devBot(t)
+	l := link(t, b, "1", "alice", "tok-alice-0123456789")
+	if err := b.fullIndex(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	fc.mu.Lock()
+	fc.users["tok-alice-0123456789"].private = true
+	fc.mu.Unlock()
+	l, _ = b.Store.GetLink(ctx, "1")
+	if err := b.updateIndex(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := b.Store.GetLink(ctx, "1"); !l.IsPrivate {
+		t.Fatal("update kept a now private profile public")
+	}
+	rows, err := b.Store.WhoKnowsGlobal(ctx, store.WhoKnowsGlobalParams{Kind: int16(kindArtist), ItemID: 7, Viewer: "2", Lim: 10})
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("someone else still sees the private profile: %v %v", rows, err)
+	}
+	// A revoked token now ends the update and drops the link.
+	fc.mu.Lock()
+	fc.revoked["tok-alice-0123456789"] = true
+	fc.mu.Unlock()
+	if err := b.updateIndex(ctx, l); !errors.Is(err, errRevoked) {
+		t.Fatalf("update with a revoked token = %v", err)
+	}
+}
+
+func TestHousekeepingPrunes(t *testing.T) {
+	b, _ := devBot(t)
+	b.seen[sighting{1, 2}] = time.Now().Add(-2 * seenEvery)
+	b.guildNames[1] = guildName{name: "x", expires: time.Now().Add(-time.Second)}
+	b.pruneSeen()
+	if len(b.seen) != 0 || len(b.guildNames) != 0 {
+		t.Fatal("prune kept stale entries")
+	}
+}
+
 func TestOpsFormatting(t *testing.T) {
+	long := strings.Repeat("é", 2000)
 	for _, c := range []struct{ got, want string }{
 		{bytesize(int64(512)), "512 B"}, {bytesize(uint64(3 << 20)), "3.0 MiB"}, {bytesize(int64(1536)), "1.5 KiB"},
 		{compact(950), "950"}, {compact(12_345), "12.3k"}, {compact(1_250_000), "1.2M"},
 		{specVersion([]byte("openapi: 3.1.0\ninfo:\n  title: femme\n  version: \"1.4.0\"\npaths: {}\n")), "1.4.0"},
 		{specVersion([]byte("openapi: 3.1.0\npaths: {}\n")), "unknown"},
 		{masked("64587a5c6b2337068e2502fecc4eaea7"), "`6458…` (32 chars)"}, {masked("short"), "`••••`"},
+		{multiline("one *two*\n  three  ", 100), "one \\*two\\*\nthree"},
+		{fmt.Sprint(utf8.RuneCountInString(withAlt(&cover{}, long).Alt)), "1024"},
 	} {
 		if c.got != c.want {
 			t.Errorf("got %q, want %q", c.got, c.want)

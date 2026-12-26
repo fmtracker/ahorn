@@ -183,7 +183,7 @@ func (b *Bot) onDevLogLevel(data discord.SelectMenuInteractionData, e *handler.C
 		return b.devShow(e, "runtime", "-", devFail("This process's log level is fixed."))
 	}
 	b.LogLevel.Set(level)
-	b.Log.Info("dev action", "dev", e.User().ID, "action", "log-level", "level", level)
+	b.Log.Warn("dev action", "dev", e.User().ID, "action", "log-level", "level", level)
 	return b.devShow(e, "runtime", "-", devOK("Logging at **%s** and above.", level))
 }
 
@@ -253,17 +253,16 @@ func (b *Bot) onDevDo(_ discord.ButtonInteractionData, e *handler.ComponentEvent
 		return err
 	}
 	action, arg := e.Vars["action"], e.Vars["arg"]
-	b.Log.Info("dev action", "dev", e.User().ID, "action", action, "arg", arg)
+	b.Log.Warn("dev action", "dev", e.User().ID, "action", action, "arg", arg)
 	ctx, cancel := context.WithTimeout(e.Ctx, devTimeout)
 	defer cancel()
 	page, pageArg, f := b.devAct(ctx, e.Client(), action, arg)
-	if err := edit(e, b.devView(e.Ctx, e.Client(), page, pageArg, f)); err != nil {
-		return err
-	}
+	err := edit(e, b.devView(e.Ctx, e.Client(), page, pageArg, f))
 	if action == "shutdown" && b.Shutdown != nil {
+		// Confirmed, so it happens even when the message could not say so.
 		b.Shutdown()
 	}
-	return nil
+	return err
 }
 
 // A confirmation: what an action does, before it does it.
@@ -368,10 +367,11 @@ func (b *Bot) devAct(ctx context.Context, c *disgobot.Client, action, arg string
 		return user(devOK("Queued for a full rebuild; the indexer picks it up within a pass."))
 	case "wipe":
 		err := b.Store.Tx(ctx, func(q *store.Queries) error {
-			if err := q.DeletePlays(ctx, arg); err != nil {
+			// The link row before plays, the order every index writer locks them in.
+			if err := q.ResetLinkIndex(ctx, arg); err != nil {
 				return err
 			}
-			return q.ResetLinkIndex(ctx, arg)
+			return q.DeletePlays(ctx, arg)
 		})
 		if err != nil {
 			return user(devFail("Wipe failed: %s", md(err.Error(), 300)))
@@ -385,8 +385,12 @@ func (b *Bot) devAct(ctx context.Context, c *disgobot.Client, action, arg string
 		}
 		id, _ := snowflake.Parse(arg)
 		b.cancelLogin(id)
-		if err := b.Store.DeleteLinkWithToken(ctx, store.DeleteLinkWithTokenParams{DiscordUserID: l.DiscordUserID, AccessToken: l.AccessToken}); err != nil {
+		n, err := b.Store.DeleteLinkWithToken(ctx, store.DeleteLinkWithTokenParams{DiscordUserID: l.DiscordUserID, AccessToken: l.AccessToken})
+		switch {
+		case err != nil:
 			return user(devFail("Unlink failed: %s", md(err.Error(), 300)))
+		case n == 0:
+			return user(devFail("They unlinked or linked again meanwhile: nothing changed. Look again before unlinking."))
 		}
 		if err := b.OAuth.Revoke(ctx, l.AccessToken); err != nil {
 			return user(devOK("Unlinked **%s**, but FmTracker could not revoke the token: %s", md(l.FmUsername, 64), md(err.Error(), 200)))
@@ -401,15 +405,24 @@ func (b *Bot) devAct(ctx context.Context, c *disgobot.Client, action, arg string
 		return user(devOK("Forgot %s.", plural(n, "server")))
 	case "cancel-login":
 		id, _ := snowflake.Parse(arg)
+		b.mu.Lock()
+		pending := b.logins[id] != nil
+		b.mu.Unlock()
+		if !pending {
+			return user(devFail("No sign-in was in progress."))
+		}
 		b.cancelLogin(id)
 		return user(devOK("Sign-in cancelled."))
 
 	// Indexer.
 	case "kick":
-		b.wake()
-		if !b.IndexerOn {
+		switch {
+		case !b.IndexerOn:
 			return "indexer", "-", devFail("The indexer is off in this process (AHORN_INDEXER=0); another process runs it.")
+		case b.ops.indexPaused.Load():
+			return "indexer", "-", devFail("The indexer is paused: resume it first.")
 		}
+		b.wake()
 		return "indexer", "-", devOK("Indexer woken: a pass starts now.")
 	case "pause":
 		b.ops.indexPaused.Store(true)
@@ -424,7 +437,7 @@ func (b *Bot) devAct(ctx context.Context, c *disgobot.Client, action, arg string
 			return "indexer", "-", devFail("Queue failed: %s", md(err.Error(), 300))
 		}
 		b.wake()
-		return "indexer", "-", devOK("Queued %s for a full rebuild.", plural(n, "index"))
+		return "indexer", "-", devOK("Queued %s for a full rebuild.", plural(n, "link"))
 
 	// Caches.
 	case "clear-reads":
@@ -442,7 +455,7 @@ func (b *Bot) devAct(ctx context.Context, c *disgobot.Client, action, arg string
 		}
 		return "db", "-", devOK("Statistics refreshed in %s.", ms(time.Since(start)))
 	case "prune-items":
-		n, err := b.Store.PruneItems(ctx)
+		n, err := b.Store.PruneUnusedItems(ctx)
 		if err != nil {
 			return "db", "-", devFail("Prune failed: %s", md(err.Error(), 300))
 		}
@@ -452,6 +465,8 @@ func (b *Bot) devAct(ctx context.Context, c *disgobot.Client, action, arg string
 		if err != nil {
 			return "db", "-", devFail("Prune failed: %s", md(err.Error(), 300))
 		}
+		// Whoever was pruned is recorded again at their next interaction, not seenEvery later.
+		b.forgetSightings(func(sighting) bool { return true })
 		return "db", "-", devOK("Deleted %s.", plural(n, "sighting"))
 
 	// Discord.
@@ -602,7 +617,7 @@ func (b *Bot) devHome(ctx context.Context, c *disgobot.Client, f *flash) view {
 	s := b.snapshot(ctx, c)
 	head := fmt.Sprintf("-# up %s · build %s · %s · %s in AHORN_DEV_IDS", uptime(s.Uptime), s.Build.short(), s.Build.Go, plural(len(b.DevIDs), "developer"))
 	if s.MaintOn {
-		head += "\n🚧 **Maintenance is on:** " + md(s.Maint, 200)
+		head += "\n🚧 **Maintenance is on:** " + multiline(s.Maint, 200)
 	}
 	parts := []discord.ContainerSubComponent{
 		discord.NewTextDisplay("-# 🧰 ahorn dev panel · 🏠 Overview\n## Control panel\n" + head),
@@ -627,7 +642,7 @@ func (b *Bot) devUsers(ctx context.Context, arg string, f *flash) view {
 	if err != nil || page < 1 {
 		page = 1
 	}
-	stats, err := b.Store.LinkStats(ctx, store.LinkStatsParams{FullBefore: time.Now().Add(-fullEvery).Unix(), UpdateBefore: time.Now().Add(-updateEvery).Unix()})
+	stats, err := b.Store.LinkStats(ctx, linkStatsAt(time.Now()))
 	if err != nil {
 		return devFrame("users", "Users", devFail("Database: %s", md(err.Error(), 300)), colorError, nil)
 	}
@@ -769,6 +784,9 @@ func (b *Bot) devUser(ctx context.Context, c *disgobot.Client, id string, f *fla
 	}
 	index := fmt.Sprintf("🗂️ **Index** · %s · updated %s%s\n-# %s · %s · %s · %s",
 		indexState(l), updatedState(l), busy, plural(n[kindArtist], "artist"), plural(n[kindAlbum], "album"), plural(n[kindTrack], "track"), cursor)
+	if l.IndexFailures > 0 {
+		index += fmt.Sprintf("\n-# ⚠️ %s in a row; the indexer tries again %s", plural(int64(l.IndexFailures), "failure"), timestamp(l.RetryAt, "R"))
+	}
 
 	b.mu.Lock()
 	pending := b.logins[uid]
@@ -813,7 +831,7 @@ func cmpOr(s, fallback string) string {
 
 func (b *Bot) devIndexer(ctx context.Context, f *flash) view {
 	now := time.Now()
-	stats, err := b.Store.LinkStats(ctx, store.LinkStatsParams{FullBefore: now.Add(-fullEvery).Unix(), UpdateBefore: now.Add(-updateEvery).Unix()})
+	stats, err := b.Store.LinkStats(ctx, linkStatsAt(now))
 	if err != nil {
 		return devFrame("indexer", "Indexer", devFail("Database: %s", md(err.Error(), 300)), colorError, nil)
 	}
@@ -839,9 +857,9 @@ func (b *Bot) devIndexer(ctx context.Context, f *flash) view {
 	if stats.OldestIndex > 0 {
 		oldest = timestamp(stats.OldestIndex, "R")
 	}
-	queue := fmt.Sprintf("📋 **Queue** · %s waiting for a first index · %s due for a rebuild · %s due for an update\n-# oldest rebuild %s · %s linked",
-		num(stats.NeverIndexed), num(stats.DueFull), num(stats.DueUpdate), oldest, num(stats.Links))
-	if due, err := b.Store.LinksDueFull(ctx, store.LinksDueFullParams{Before: now.Add(-fullEvery).Unix(), Lim: 5}); err == nil && len(due) > 0 {
+	queue := fmt.Sprintf("📋 **Queue** · %s waiting for a first index · %s due for a rebuild · %s due for an update\n-# oldest rebuild %s · %s linked · %s backing off after failures",
+		num(stats.NeverIndexed), num(stats.DueFull), num(stats.DueUpdate), oldest, num(stats.Links), num(stats.BackingOff))
+	if due, err := b.Store.LinksDueFull(ctx, store.LinksDueFullParams{Before: now.Add(-fullEvery).Unix(), Now: now.Unix(), Lim: 5}); err == nil && len(due) > 0 {
 		var next []string
 		for _, l := range due {
 			next = append(next, fmt.Sprintf("**%s** (%s)", md(l.FmUsername, 30), indexState(l)))
@@ -1061,7 +1079,7 @@ func (b *Bot) devMaint(f *flash) view {
 	accent := colorOK
 	toggle := discord.NewPrimaryButton("Turn on…", "/dev/maint").WithEmoji(discord.ComponentEmoji{Name: "🚧"})
 	if on {
-		state = fmt.Sprintf("🚧 **On** since %s\n> %s", timestamp(b.ops.maintenanceSince.Load(), "R"), md(msg, 500))
+		state = fmt.Sprintf("🚧 **On** since %s\n>>> %s", timestamp(b.ops.maintenanceSince.Load(), "R"), multiline(msg, 500))
 		accent = colorWarn
 		toggle = discord.NewSuccessButton("Turn off", "/dev/do/maint-off/-").WithEmoji(discord.ComponentEmoji{Name: "✅"})
 	}

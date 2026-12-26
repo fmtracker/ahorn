@@ -66,6 +66,29 @@ func (s *Store) Info(ctx context.Context) (Info, error) {
 	return info, err
 }
 
+// PruneUnusedItems deletes the names no index counts anymore. plays has no foreign key to items,
+// so the delete must not race an index write that counts a name again: it first locks out writes
+// to items, then to plays, the order index writers take them in, so it cannot deadlock with them.
+// Index writes wait meanwhile; lock_timeout gives up rather than queue behind a long rebuild.
+func (s *Store) PruneUnusedItems(ctx context.Context) (int64, error) {
+	var n int64
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		for _, stmt := range []string{
+			"SET LOCAL lock_timeout = '10s'",
+			"LOCK TABLE items IN SHARE ROW EXCLUSIVE MODE",
+			"LOCK TABLE plays IN SHARE MODE",
+		} {
+			if _, err := tx.Exec(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		var err error
+		n, err = s.WithTx(tx).PruneItems(ctx)
+		return err
+	})
+	return n, err
+}
+
 // Analyze refreshes the planner's statistics, and with them the row estimates of Info.
 func (s *Store) Analyze(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, "ANALYZE links, items, plays, guild_users")

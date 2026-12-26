@@ -36,7 +36,7 @@ func (q *Queries) AddPlays(ctx context.Context, arg AddPlaysParams) error {
 
 const advanceCursor = `-- name: AdvanceCursor :execrows
 UPDATE links SET cursor_at = $1, cursor_id = $2, updated_at = $3,
-    play_total = play_total + $4
+    play_total = play_total + $4, index_failures = 0, retry_at = 0
 WHERE discord_user_id = $5 AND access_token = $6
   AND cursor_at = $7 AND cursor_id = $8
 `
@@ -171,7 +171,7 @@ func (q *Queries) DeleteLink(ctx context.Context, discordUserID string) error {
 	return err
 }
 
-const deleteLinkWithToken = `-- name: DeleteLinkWithToken :exec
+const deleteLinkWithToken = `-- name: DeleteLinkWithToken :execrows
 DELETE FROM links WHERE discord_user_id = $1 AND access_token = $2
 `
 
@@ -182,9 +182,12 @@ type DeleteLinkWithTokenParams struct {
 
 // Removes a link only if it still holds the given token, so a revoked token
 // never deletes a link the user made again in the meantime.
-func (q *Queries) DeleteLinkWithToken(ctx context.Context, arg DeleteLinkWithTokenParams) error {
-	_, err := q.db.Exec(ctx, deleteLinkWithToken, arg.DiscordUserID, arg.AccessToken)
-	return err
+func (q *Queries) DeleteLinkWithToken(ctx context.Context, arg DeleteLinkWithTokenParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteLinkWithToken, arg.DiscordUserID, arg.AccessToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const deletePlays = `-- name: DeletePlays :exec
@@ -232,7 +235,7 @@ func (q *Queries) FindItemByName(ctx context.Context, arg FindItemByNameParams) 
 }
 
 const findLinksByUsername = `-- name: FindLinksByUsername :many
-SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total FROM links WHERE lower(fm_username) = lower($1::text) ORDER BY created_at DESC LIMIT 25
+SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total, index_failures, retry_at FROM links WHERE lower(fm_username) = lower($1::text) ORDER BY created_at DESC LIMIT 25
 `
 
 func (q *Queries) FindLinksByUsername(ctx context.Context, username string) ([]Link, error) {
@@ -256,6 +259,8 @@ func (q *Queries) FindLinksByUsername(ctx context.Context, username string) ([]L
 			&i.CursorAt,
 			&i.CursorID,
 			&i.PlayTotal,
+			&i.IndexFailures,
+			&i.RetryAt,
 		); err != nil {
 			return nil, err
 		}
@@ -315,7 +320,7 @@ func (q *Queries) GetItem(ctx context.Context, arg GetItemParams) (Item, error) 
 }
 
 const getLink = `-- name: GetLink :one
-SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total FROM links WHERE discord_user_id = $1
+SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total, index_failures, retry_at FROM links WHERE discord_user_id = $1
 `
 
 func (q *Queries) GetLink(ctx context.Context, discordUserID string) (Link, error) {
@@ -333,8 +338,83 @@ func (q *Queries) GetLink(ctx context.Context, discordUserID string) (Link, erro
 		&i.CursorAt,
 		&i.CursorID,
 		&i.PlayTotal,
+		&i.IndexFailures,
+		&i.RetryAt,
 	)
 	return i, err
+}
+
+const guildCrowns = `-- name: GuildCrowns :many
+SELECT item_id, name, discord_user_id, display_name, plays, place FROM (
+    SELECT p.item_id, i.name, p.discord_user_id, g.display_name, p.plays,
+        row_number() OVER (PARTITION BY p.item_id ORDER BY p.plays DESC, p.discord_user_id) AS place
+    FROM guild_users g
+    JOIN links l ON l.discord_user_id = g.discord_user_id AND NOT l.is_private
+    JOIN plays p ON p.discord_user_id = g.discord_user_id AND p.kind = 0 AND p.plays >= $1
+    JOIN items i ON i.kind = 0 AND i.id = p.item_id
+    WHERE g.guild_id = $2
+) ranked
+WHERE place <= 2
+ORDER BY item_id, place
+`
+
+type GuildCrownsParams struct {
+	MinPlays int64
+	GuildID  string
+}
+
+type GuildCrownsRow struct {
+	ItemID        int64
+	Name          string
+	DiscordUserID string
+	DisplayName   string
+	Plays         int64
+	Place         int64
+}
+
+// Each artist's two members with the most plays, among those with at least min_plays: the crown
+// holder (place 1) and who comes next. Ties go to the lower Discord ID.
+func (q *Queries) GuildCrowns(ctx context.Context, arg GuildCrownsParams) ([]GuildCrownsRow, error) {
+	rows, err := q.db.Query(ctx, guildCrowns, arg.MinPlays, arg.GuildID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GuildCrownsRow
+	for rows.Next() {
+		var i GuildCrownsRow
+		if err := rows.Scan(
+			&i.ItemID,
+			&i.Name,
+			&i.DiscordUserID,
+			&i.DisplayName,
+			&i.Plays,
+			&i.Place,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const guildMembers = `-- name: GuildMembers :one
+
+SELECT count(*) FROM guild_users g
+JOIN links l ON l.discord_user_id = g.discord_user_id AND NOT l.is_private AND l.indexed_at > 0
+WHERE g.guild_id = $1
+`
+
+// Server charts, from the index of a server's members. Private profiles never count.
+// How many members of a server ahorn knows the plays of.
+func (q *Queries) GuildMembers(ctx context.Context, guildID string) (int64, error) {
+	row := q.db.QueryRow(ctx, guildMembers, guildID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
 }
 
 const guildStats = `-- name: GuildStats :one
@@ -353,6 +433,82 @@ func (q *Queries) GuildStats(ctx context.Context) (GuildStatsRow, error) {
 	return i, err
 }
 
+const guildTop = `-- name: GuildTop :many
+SELECT i.id, i.name, i.artist, sum(p.plays)::bigint AS plays, count(*) AS listeners
+FROM guild_users g
+JOIN links l ON l.discord_user_id = g.discord_user_id AND NOT l.is_private
+JOIN plays p ON p.discord_user_id = g.discord_user_id AND p.kind = $1
+JOIN items i ON i.kind = p.kind AND i.id = p.item_id
+WHERE g.guild_id = $2
+GROUP BY i.id, i.name, i.artist
+ORDER BY plays DESC, i.id
+LIMIT $4 OFFSET $3
+`
+
+type GuildTopParams struct {
+	Kind    int16
+	GuildID string
+	Off     int32
+	Lim     int32
+}
+
+type GuildTopRow struct {
+	ID        int64
+	Name      string
+	Artist    string
+	Plays     int64
+	Listeners int64
+}
+
+// The most played artists, albums or tracks among a server's members.
+func (q *Queries) GuildTop(ctx context.Context, arg GuildTopParams) ([]GuildTopRow, error) {
+	rows, err := q.db.Query(ctx, guildTop,
+		arg.Kind,
+		arg.GuildID,
+		arg.Off,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GuildTopRow
+	for rows.Next() {
+		var i GuildTopRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Artist,
+			&i.Plays,
+			&i.Listeners,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const indexFailed = `-- name: IndexFailed :exec
+UPDATE links SET index_failures = index_failures + 1, retry_at = $1
+WHERE discord_user_id = $2 AND access_token = $3
+`
+
+type IndexFailedParams struct {
+	RetryAt       int64
+	DiscordUserID string
+	AccessToken   string
+}
+
+// Counts a failed index job and keeps the link out of the queue until retry_at.
+func (q *Queries) IndexFailed(ctx context.Context, arg IndexFailedParams) error {
+	_, err := q.db.Exec(ctx, indexFailed, arg.RetryAt, arg.DiscordUserID, arg.AccessToken)
+	return err
+}
+
 const linkStats = `-- name: LinkStats :one
 
 SELECT count(*) AS links,
@@ -360,7 +516,9 @@ SELECT count(*) AS links,
     count(*) FILTER (WHERE indexed_at > 0 AND indexed_at < $1) AS due_full,
     count(*) FILTER (WHERE indexed_at > 0 AND updated_at < $2) AS due_update,
     count(*) FILTER (WHERE is_private) AS private,
-    coalesce(min(indexed_at) FILTER (WHERE indexed_at > 0), 0)::bigint AS oldest_index,
+    count(*) FILTER (WHERE retry_at > $3) AS backing_off,
+    -- 1 is a queued rebuild, not a time.
+    coalesce(min(indexed_at) FILTER (WHERE indexed_at > 1), 0)::bigint AS oldest_index,
     coalesce(sum(play_total), 0)::bigint AS plays
 FROM links
 `
@@ -368,6 +526,7 @@ FROM links
 type LinkStatsParams struct {
 	FullBefore   int64
 	UpdateBefore int64
+	Now          int64
 }
 
 type LinkStatsRow struct {
@@ -376,6 +535,7 @@ type LinkStatsRow struct {
 	DueFull      int64
 	DueUpdate    int64
 	Private      int64
+	BackingOff   int64
 	OldestIndex  int64
 	Plays        int64
 }
@@ -383,7 +543,7 @@ type LinkStatsRow struct {
 // Operations: /bot-stats and the /dev panel.
 // Links by index state. due_full counts indexed links whose daily rebuild is due.
 func (q *Queries) LinkStats(ctx context.Context, arg LinkStatsParams) (LinkStatsRow, error) {
-	row := q.db.QueryRow(ctx, linkStats, arg.FullBefore, arg.UpdateBefore)
+	row := q.db.QueryRow(ctx, linkStats, arg.FullBefore, arg.UpdateBefore, arg.Now)
 	var i LinkStatsRow
 	err := row.Scan(
 		&i.Links,
@@ -391,6 +551,7 @@ func (q *Queries) LinkStats(ctx context.Context, arg LinkStatsParams) (LinkStats
 		&i.DueFull,
 		&i.DueUpdate,
 		&i.Private,
+		&i.BackingOff,
 		&i.OldestIndex,
 		&i.Plays,
 	)
@@ -399,18 +560,21 @@ func (q *Queries) LinkStats(ctx context.Context, arg LinkStatsParams) (LinkStats
 
 const linksDueFull = `-- name: LinksDueFull :many
 
-SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total FROM links WHERE indexed_at < $1 ORDER BY indexed_at LIMIT $2
+SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total, index_failures, retry_at FROM links WHERE indexed_at < $1 AND retry_at <= $2
+ORDER BY indexed_at, discord_user_id LIMIT $3
 `
 
 type LinksDueFullParams struct {
 	Before int64
+	Now    int64
 	Lim    int32
 }
 
 // Index upkeep.
-// Links never indexed or last rebuilt before the given time, oldest first.
+// Links never indexed or last rebuilt before the given time, oldest first, skipping those backing
+// off after failures.
 func (q *Queries) LinksDueFull(ctx context.Context, arg LinksDueFullParams) ([]Link, error) {
-	rows, err := q.db.Query(ctx, linksDueFull, arg.Before, arg.Lim)
+	rows, err := q.db.Query(ctx, linksDueFull, arg.Before, arg.Now, arg.Lim)
 	if err != nil {
 		return nil, err
 	}
@@ -430,6 +594,8 @@ func (q *Queries) LinksDueFull(ctx context.Context, arg LinksDueFullParams) ([]L
 			&i.CursorAt,
 			&i.CursorID,
 			&i.PlayTotal,
+			&i.IndexFailures,
+			&i.RetryAt,
 		); err != nil {
 			return nil, err
 		}
@@ -442,16 +608,18 @@ func (q *Queries) LinksDueFull(ctx context.Context, arg LinksDueFullParams) ([]L
 }
 
 const linksDueUpdate = `-- name: LinksDueUpdate :many
-SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total FROM links WHERE indexed_at > 0 AND updated_at < $1 ORDER BY updated_at LIMIT $2
+SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total, index_failures, retry_at FROM links WHERE indexed_at > 0 AND updated_at < $1 AND retry_at <= $2
+ORDER BY updated_at, discord_user_id LIMIT $3
 `
 
 type LinksDueUpdateParams struct {
 	Before int64
+	Now    int64
 	Lim    int32
 }
 
 func (q *Queries) LinksDueUpdate(ctx context.Context, arg LinksDueUpdateParams) ([]Link, error) {
-	rows, err := q.db.Query(ctx, linksDueUpdate, arg.Before, arg.Lim)
+	rows, err := q.db.Query(ctx, linksDueUpdate, arg.Before, arg.Now, arg.Lim)
 	if err != nil {
 		return nil, err
 	}
@@ -471,6 +639,8 @@ func (q *Queries) LinksDueUpdate(ctx context.Context, arg LinksDueUpdateParams) 
 			&i.CursorAt,
 			&i.CursorID,
 			&i.PlayTotal,
+			&i.IndexFailures,
+			&i.RetryAt,
 		); err != nil {
 			return nil, err
 		}
@@ -483,7 +653,7 @@ func (q *Queries) LinksDueUpdate(ctx context.Context, arg LinksDueUpdateParams) 
 }
 
 const listLinks = `-- name: ListLinks :many
-SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total FROM links ORDER BY created_at DESC, discord_user_id LIMIT $2 OFFSET $1
+SELECT discord_user_id, fm_username, access_token, scope, created_at, is_private, indexed_at, updated_at, cursor_at, cursor_id, play_total, index_failures, retry_at FROM links ORDER BY created_at DESC, discord_user_id LIMIT $2 OFFSET $1
 `
 
 type ListLinksParams struct {
@@ -512,6 +682,8 @@ func (q *Queries) ListLinks(ctx context.Context, arg ListLinksParams) ([]Link, e
 			&i.CursorAt,
 			&i.CursorID,
 			&i.PlayTotal,
+			&i.IndexFailures,
+			&i.RetryAt,
 		); err != nil {
 			return nil, err
 		}
@@ -575,7 +747,8 @@ const pruneItems = `-- name: PruneItems :execrows
 DELETE FROM items i WHERE NOT EXISTS (SELECT 1 FROM plays p WHERE p.kind = i.kind AND p.item_id = i.id)
 `
 
-// Names nobody's index counts anymore.
+// Names nobody's index counts anymore. Only through Store.PruneUnusedItems, which locks out index
+// writes while it runs.
 func (q *Queries) PruneItems(ctx context.Context) (int64, error) {
 	result, err := q.db.Exec(ctx, pruneItems)
 	if err != nil {
@@ -585,10 +758,11 @@ func (q *Queries) PruneItems(ctx context.Context) (int64, error) {
 }
 
 const queueRebuild = `-- name: QueueRebuild :execrows
-UPDATE links SET indexed_at = 1 WHERE discord_user_id = $1 AND indexed_at > 0
+UPDATE links SET indexed_at = 1, retry_at = 0 WHERE discord_user_id = $1 AND indexed_at > 0
 `
 
 // Makes an indexed link due for a full rebuild while it stays usable; see 0003_rebuild_uncapped.sql.
+// A queued link is tried at once, even while backing off.
 func (q *Queries) QueueRebuild(ctx context.Context, discordUserID string) (int64, error) {
 	result, err := q.db.Exec(ctx, queueRebuild, discordUserID)
 	if err != nil {
@@ -598,7 +772,7 @@ func (q *Queries) QueueRebuild(ctx context.Context, discordUserID string) (int64
 }
 
 const queueRebuildAll = `-- name: QueueRebuildAll :execrows
-UPDATE links SET indexed_at = 1 WHERE indexed_at > 0
+UPDATE links SET indexed_at = 1, retry_at = 0 WHERE indexed_at > 0
 `
 
 func (q *Queries) QueueRebuildAll(ctx context.Context) (int64, error) {
@@ -610,10 +784,13 @@ func (q *Queries) QueueRebuildAll(ctx context.Context) (int64, error) {
 }
 
 const resetLinkIndex = `-- name: ResetLinkIndex :exec
-UPDATE links SET indexed_at = 0, updated_at = 0, cursor_at = 0, cursor_id = 0, play_total = 0 WHERE discord_user_id = $1
+UPDATE links SET indexed_at = 0, updated_at = 0, cursor_at = 0, cursor_id = 0, play_total = 0,
+    index_failures = 0, retry_at = 0
+WHERE discord_user_id = $1
 `
 
-// With DeletePlays: the link counts as never indexed, so the next command waits for a first index.
+// Before DeletePlays, in the same transaction: index writers lock the link row before plays.
+// The link then counts as never indexed, so the next command waits for a first index.
 func (q *Queries) ResetLinkIndex(ctx context.Context, discordUserID string) error {
 	_, err := q.db.Exec(ctx, resetLinkIndex, discordUserID)
 	return err
@@ -741,7 +918,7 @@ func (q *Queries) SeeGuildUser(ctx context.Context, arg SeeGuildUserParams) erro
 const setIndexed = `-- name: SetIndexed :execrows
 UPDATE links SET indexed_at = $1, updated_at = $1,
     cursor_at = $2, cursor_id = $3, is_private = $4,
-    play_total = $5
+    play_total = $5, index_failures = 0, retry_at = 0
 WHERE discord_user_id = $6 AND access_token = $7
 `
 
@@ -790,6 +967,24 @@ func (q *Queries) SetPlays(ctx context.Context, arg SetPlaysParams) error {
 		arg.ItemID,
 		arg.Plays,
 	)
+	return err
+}
+
+const setPrivate = `-- name: SetPrivate :exec
+UPDATE links SET is_private = $1
+WHERE discord_user_id = $2 AND access_token = $3 AND is_private <> $1
+`
+
+type SetPrivateParams struct {
+	IsPrivate     bool
+	DiscordUserID string
+	AccessToken   string
+}
+
+// femme's privacy setting, checked on every update so a profile made private leaves other
+// people's lists right away rather than at the next rebuild.
+func (q *Queries) SetPrivate(ctx context.Context, arg SetPrivateParams) error {
+	_, err := q.db.Exec(ctx, setPrivate, arg.IsPrivate, arg.DiscordUserID, arg.AccessToken)
 	return err
 }
 
@@ -873,7 +1068,7 @@ func (q *Queries) TopGuilds(ctx context.Context, lim int32) ([]TopGuildsRow, err
 }
 
 const touchUpdated = `-- name: TouchUpdated :exec
-UPDATE links SET updated_at = $2 WHERE discord_user_id = $1
+UPDATE links SET updated_at = $2, index_failures = 0, retry_at = 0 WHERE discord_user_id = $1
 `
 
 type TouchUpdatedParams struct {
@@ -928,7 +1123,9 @@ ON CONFLICT (discord_user_id) DO UPDATE SET
     indexed_at = 0,
     updated_at = 0,
     cursor_at = 0,
-    cursor_id = 0
+    cursor_id = 0,
+    index_failures = 0,
+    retry_at = 0
 `
 
 type UpsertLinkParams struct {

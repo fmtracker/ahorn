@@ -15,10 +15,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	disgobot "github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/elisiei/ahorn/internal/store"
@@ -80,8 +82,9 @@ func (o *ops) setMaintenance(msg string) {
 		o.maintenance.Store(nil)
 		return
 	}
-	o.maintenanceSince.Store(time.Now().Unix())
-	o.maintenance.Store(&msg)
+	if o.maintenance.Swap(&msg) == nil { // an edited message keeps "on since"
+		o.maintenanceSince.Store(time.Now().Unix())
+	}
 }
 
 // isDev reports whether id is in AHORN_DEV_IDS.
@@ -107,7 +110,7 @@ func (b *Bot) observe(next handler.Handler) handler.Handler {
 		if e.Type() == discord.InteractionTypeAutocomplete {
 			return e.AutocompleteResult(nil)
 		}
-		return e.CreateMessage(notice(colorWarn, "ahorn is under maintenance", md(msg, 500), "Try again in a little while.").create(true))
+		return e.CreateMessage(notice(colorWarn, "ahorn is under maintenance", multiline(msg, 500), "Try again in a little while.").create(true))
 	}
 }
 
@@ -207,10 +210,7 @@ func (b *Bot) snapshot(ctx context.Context, client *disgobot.Client) snapshot {
 	var wg sync.WaitGroup
 	wg.Go(func() { s.DB, s.DBErr = b.Store.Info(ctx) })
 	wg.Go(func() {
-		now := time.Now()
-		s.Links, s.LinksErr = b.Store.LinkStats(ctx, store.LinkStatsParams{
-			FullBefore: now.Add(-fullEvery).Unix(), UpdateBefore: now.Add(-updateEvery).Unix(),
-		})
+		s.Links, s.LinksErr = b.Store.LinkStats(ctx, linkStatsAt(time.Now()))
 		s.Guilds, _ = b.Store.GuildStats(ctx)
 	})
 	wg.Go(func() {
@@ -231,7 +231,7 @@ func (b *Bot) snapshot(ctx context.Context, client *disgobot.Client) snapshot {
 			wg.Go(func() {
 				// Approximate counts change slowly; a minute spares Discord's rate limit.
 				s.App, _ = cached(b, "ops/application", time.Minute, func() (*discord.Application, error) {
-					return client.Rest.GetCurrentApplication()
+					return client.Rest.GetCurrentApplication(rest.WithCtx(ctx))
 				})
 			})
 		}
@@ -252,13 +252,43 @@ func (b *Bot) snapshot(ctx context.Context, client *disgobot.Client) snapshot {
 	s.Index.PassTook = time.Duration(b.ops.passTook.Load())
 	s.Index.Jobs, s.Index.Failed = b.ops.indexJobs.Load(), b.ops.indexFailed.Load()
 
-	s.Uses, s.Commands = b.ops.topCommands(5)
+	s.Uses, s.Commands = b.ops.topCommands(6) // one more, as /dev is left out for most
 	s.Clicks, s.Modals, s.Searches, s.Failures = b.ops.components.Load(), b.ops.modals.Load(), b.ops.autocompletes.Load(), b.ops.failures.Load()
 	b.mu.Lock()
 	s.Logins = len(b.logins)
 	b.mu.Unlock()
 	wg.Wait()
 	return s
+}
+
+// publicSnapshotTTL is how long /bot-stats reuses a snapshot: anyone may run it, and each one
+// scans links and guild_users and asks femme and Discord.
+const publicSnapshotTTL = 20 * time.Second
+
+// sharedSnapshot is a recent snapshot, shared by everyone asking within publicSnapshotTTL.
+func (b *Bot) sharedSnapshot(ctx context.Context, client *disgobot.Client) snapshot {
+	s, _ := cached(b, "ops/snapshot", publicSnapshotTTL, func() (snapshot, error) {
+		// Not the asker's context: the load is shared with whoever asks meanwhile.
+		return b.snapshot(context.WithoutCancel(ctx), client), nil
+	})
+	return s
+}
+
+func linkStatsAt(now time.Time) store.LinkStatsParams {
+	return store.LinkStatsParams{FullBefore: now.Add(-fullEvery).Unix(), UpdateBefore: now.Add(-updateEvery).Unix(), Now: now.Unix()}
+}
+
+// multiline escapes text for Discord markdown like md, but keeps its line breaks.
+func multiline(s string, max int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	for i, l := range lines {
+		lines[i] = md(l, max)
+	}
+	out := strings.Join(lines, "\n")
+	if utf8.RuneCountInString(out) > max {
+		out = clip(out, max)
+	}
+	return out
 }
 
 func readBuild() buildInfo {

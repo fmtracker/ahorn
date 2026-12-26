@@ -18,14 +18,14 @@ func (b *Bot) onBotStats(_ discord.SlashCommandInteractionData, e *handler.Comma
 	if err := e.DeferCreateMessage(true); err != nil {
 		return err
 	}
-	return edit(e, renderBotStats(b.snapshot(e.Ctx, e.Client()), b.isDev(e.User().ID), b.Store.Describe()))
+	return edit(e, renderBotStats(b.sharedSnapshot(e.Ctx, e.Client()), b.isDev(e.User().ID), b.Store.Describe()))
 }
 
 func (b *Bot) onBotStatsRefresh(_ discord.ButtonInteractionData, e *handler.ComponentEvent) error {
 	if err := e.DeferUpdateMessage(); err != nil {
 		return err
 	}
-	return edit(e, renderBotStats(b.snapshot(e.Ctx, e.Client()), b.isDev(e.User().ID), b.Store.Describe()))
+	return edit(e, renderBotStats(b.sharedSnapshot(e.Ctx, e.Client()), b.isDev(e.User().ID), b.Store.Describe()))
 }
 
 func renderBotStats(s snapshot, dev bool, dbAddr string) view {
@@ -34,7 +34,7 @@ func renderBotStats(s snapshot, dev bool, dbAddr string) view {
 			uptime(s.Uptime), s.Build.short(), s.Build.Go, timestamp(s.At.Unix(), "T"))),
 	}
 	if s.MaintOn {
-		parts = append(parts, discord.NewTextDisplay("🚧 **Maintenance mode:** "+md(s.Maint, 200)))
+		parts = append(parts, discord.NewTextDisplay("🚧 **Maintenance mode:** "+multiline(s.Maint, 200)))
 	}
 	parts = append(parts, discord.NewSmallSeparator())
 	parts = append(parts, statsParts(s, dev, dbAddr)...)
@@ -146,9 +146,14 @@ func statsParts(s snapshot, dev bool, dbAddr string) []discord.ContainerSubCompo
 	if len(s.Uses) > 0 {
 		var top []string
 		for _, u := range s.Uses {
+			if u.Name == "/dev" && !dev || len(top) == 5 {
+				continue
+			}
 			top = append(top, fmt.Sprintf("`%s` %s", u.Name, num(u.Uses)))
 		}
-		usage += "\n-# most used: " + strings.Join(top, " · ")
+		if len(top) > 0 {
+			usage += "\n-# most used: " + strings.Join(top, " · ")
+		}
 	}
 	data = append(data, usage)
 

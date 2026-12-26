@@ -1,0 +1,357 @@
+package bot
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/handler"
+	"github.com/disgoorg/snowflake/v2"
+	fmtracker "github.com/fmtracker/libgo"
+
+	"github.com/elisiei/ahorn/internal/store"
+)
+
+// Server charts: what a server's members play the most, and who holds each artist's crown. Both
+// come from the index of the members ahorn has seen there, so they cover all time, and are kept
+// for serverTTL: summing every member's counts is the heaviest read ahorn makes.
+
+const (
+	serverTTL      = 5 * time.Minute
+	serverPageSize = 10
+	crownMinPlays  = 30 // fewer plays than this hold no crown
+	crownsPerPage  = 10
+)
+
+func notInServer(e interaction) error {
+	return e.CreateMessage(notice(colorMuted, "Only in servers", "Run this in a server to see what its members play.", "").create(true))
+}
+
+func (b *Bot) onServer(d discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
+	if e.GuildID() == nil {
+		return notInServer(e)
+	}
+	if err := e.DeferCreateMessage(false); err != nil {
+		return err
+	}
+	v, ok := b.serverTop(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest), kindOf(*d.SubCommandName), 1)
+	if !ok {
+		return failPublic(e, v)
+	}
+	return edit(e, v)
+}
+
+// ownedPage reads /…/{owner}/…/{page} of a list button and turns away anyone but its owner,
+// answering them privately; ok is false then.
+func ownedPage(e *handler.ComponentEvent, again string) (page int, ok bool, err error) {
+	owner, err1 := snowflake.Parse(e.Vars["owner"])
+	page, err2 := strconv.Atoi(e.Vars["page"])
+	if err1 != nil || err2 != nil || page < 1 {
+		return 0, false, fmt.Errorf("bad list button %q", e.Data.CustomID())
+	}
+	if owner != e.User().ID {
+		return 0, false, e.CreateMessage(notice(colorMuted, "Not your list", "Run `"+again+"` to browse on your own.", "").create(true))
+	}
+	return page, true, nil
+}
+
+// onServerPage flips a server chart: /srv/{owner}/{kind}/{page}.
+func (b *Bot) onServerPage(_ discord.ButtonInteractionData, e *handler.ComponentEvent) error {
+	page, ok, err := ownedPage(e, "/server")
+	if !ok || e.GuildID() == nil {
+		return err
+	}
+	if err := e.DeferUpdateMessage(); err != nil {
+		return err
+	}
+	v, _ := b.serverTop(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest), kindOf(e.Vars["kind"]), page)
+	return edit(e, v)
+}
+
+// onServerWhoKnows opens Who Knows privately for an entry of a server chart: /srvwk/{kind}.
+func (b *Bot) onServerWhoKnows(data discord.SelectMenuInteractionData, e *handler.ComponentEvent) error {
+	sel, ok := data.(discord.StringSelectMenuInteractionData)
+	if !ok || len(sel.Values) == 0 {
+		return fmt.Errorf("bad server menu %q", e.Data.CustomID())
+	}
+	if err := e.DeferCreateMessage(true); err != nil {
+		return err
+	}
+	v, _ := b.whoKnows(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest), kindOf(e.Vars["kind"]), idPrefix+sel.Values[0], false)
+	return edit(e, v)
+}
+
+type serverChart struct {
+	Owner   snowflake.ID
+	Scope   string
+	Kind    kind
+	Page    int
+	Members int64
+	Rows    []store.GuildTopRow
+	More    bool
+	Cover   *cover
+}
+
+func (b *Bot) serverTop(ctx context.Context, a asker, k kind, page int) (view, bool) {
+	type answer struct {
+		rows    []store.GuildTopRow
+		members int64
+	}
+	gid := a.guild.String()
+	got, err := cached(b, fmt.Sprintf("server/%s/%s/%d", gid, k, page), serverTTL, func() (answer, error) {
+		rows, err := b.Store.GuildTop(ctx, store.GuildTopParams{Kind: int16(k), GuildID: gid, Lim: serverPageSize + 1, Off: int32((page - 1) * serverPageSize)})
+		if err != nil {
+			return answer{}, err
+		}
+		members, err := b.Store.GuildMembers(ctx, gid)
+		return answer{rows, members}, err
+	})
+	if err != nil {
+		return b.indexFailure(err), false
+	}
+	c := serverChart{Owner: a.user, Scope: b.guildName(ctx, a.rest, *a.guild), Kind: k, Page: page, Members: got.members, Rows: got.rows}
+	if len(c.Rows) > serverPageSize {
+		c.Rows, c.More = c.Rows[:serverPageSize], true
+	}
+	if len(c.Rows) > 0 {
+		r := c.Rows[0]
+		c.Cover = b.topCover(ctx, k, fmtracker.TopItem{ID: r.ID, Name: r.Name, Artist: r.Artist})
+	}
+	return renderServerChart(c), true
+}
+
+func renderServerChart(c serverChart) view {
+	head := fmt.Sprintf("-# %s Server top %s · all time", kindIcon[c.Kind], c.Kind.plural())
+	parts := section(c.Cover, head, "## "+md(c.Scope, 60),
+		fmt.Sprintf("-# from %s ahorn knows · page %d", plural(c.Members, "member"), c.Page))
+	parts = append(parts, discord.NewSmallSeparator())
+
+	var lines []string
+	var options []discord.StringSelectMenuOption
+	for i, r := range c.Rows {
+		n := (c.Page-1)*serverPageSize + i + 1
+		name := "**" + md(r.Name, 60) + "**"
+		label := r.Name
+		if r.Artist != "" {
+			name += " — " + md(r.Artist, 40)
+			label += " — " + r.Artist
+		}
+		lines = append(lines, fmt.Sprintf("%s %s · %s · %s", rankMark(n), name, plural(r.Plays, "play"), plural(r.Listeners, "listener")))
+		options = append(options, discord.NewStringSelectMenuOption(clip(label, 100), strconv.FormatInt(r.ID, 10)).
+			WithDescription(clip(fmt.Sprintf("#%d · %s plays here", n, num(r.Plays)), 100)))
+	}
+	switch {
+	case len(lines) > 0:
+	case c.Page > 1:
+		lines = append(lines, "That's everything.")
+	default:
+		lines = append(lines, "Nobody here has plays ahorn knows of yet. Members show up once they use ahorn in this server.")
+	}
+	parts = append(parts, discord.NewTextDisplay(strings.Join(lines, "\n")), discord.NewSmallSeparator())
+	if len(options) > 0 {
+		parts = append(parts, discord.NewActionRow(discord.NewStringSelectMenu("/srvwk/"+c.Kind.String(), "Who knows…", options...)))
+	}
+	parts = append(parts, pager(fmt.Sprintf("/srv/%s/%s", c.Owner, c.Kind), c.Page, c.More),
+		discord.NewTextDisplay("-# Members who have used ahorn here, private profiles left out. Refreshed every few minutes."))
+
+	v := card(colorBrand, parts...)
+	if c.Cover != nil {
+		v = card(c.Cover.Color, parts...)
+		v.Files = []*discord.File{c.Cover.file()}
+	}
+	return v
+}
+
+// pager is Previous and Next for a list whose pages are base/1, base/2 and so on.
+func pager(base string, page int, more bool) discord.ActionRowComponent {
+	prev := discord.NewSecondaryButton("Previous", fmt.Sprintf("%s/%d", base, max(1, page-1))).
+		WithEmoji(discord.ComponentEmoji{Name: "◀️"}).WithDisabled(page == 1)
+	if page == 1 {
+		prev = prev.WithCustomID(base + "/0") // unique while disabled
+	}
+	next := discord.NewSecondaryButton("Next", fmt.Sprintf("%s/%d", base, page+1)).
+		WithEmoji(discord.ComponentEmoji{Name: "▶️"}).WithDisabled(!more)
+	return discord.NewActionRow(prev, next)
+}
+
+// Crowns.
+
+type crown struct {
+	ArtistID  int64
+	Artist    string
+	Plays     int64
+	Next      string // who comes second, empty when nobody does
+	NextPlays int64
+}
+
+type crownHolder struct {
+	UserID, Name string
+	Crowns       int
+}
+
+// crownBoard is a server's crowns: each member's, and who holds the most.
+type crownBoard struct {
+	byUser  map[string][]crown // most played first
+	holders []crownHolder      // most crowns first
+}
+
+func (b *Bot) crowns(ctx context.Context, guildID string) (*crownBoard, error) {
+	return cached(b, "crowns/"+guildID, serverTTL, func() (*crownBoard, error) {
+		rows, err := b.Store.GuildCrowns(ctx, store.GuildCrownsParams{MinPlays: crownMinPlays, GuildID: guildID})
+		if err != nil {
+			return nil, err
+		}
+		return boardOf(rows), nil
+	})
+}
+
+// boardOf builds the board from rows ordered by artist, then place.
+func boardOf(rows []store.GuildCrownsRow) *crownBoard {
+	board := &crownBoard{byUser: map[string][]crown{}}
+	names := map[string]string{}
+	var holder string
+	for _, r := range rows {
+		names[r.DiscordUserID] = r.DisplayName
+		if r.Place == 1 {
+			holder = r.DiscordUserID
+			board.byUser[holder] = append(board.byUser[holder], crown{ArtistID: r.ItemID, Artist: r.Name, Plays: r.Plays})
+			continue
+		}
+		if own := board.byUser[holder]; len(own) > 0 && own[len(own)-1].ArtistID == r.ItemID {
+			own[len(own)-1].Next, own[len(own)-1].NextPlays = r.DisplayName, r.Plays
+		}
+	}
+	for id, list := range board.byUser {
+		slices.SortFunc(list, func(a, b crown) int {
+			if a.Plays != b.Plays {
+				return int(b.Plays - a.Plays)
+			}
+			return strings.Compare(a.Artist, b.Artist)
+		})
+		board.holders = append(board.holders, crownHolder{UserID: id, Name: names[id], Crowns: len(list)})
+	}
+	slices.SortFunc(board.holders, func(a, b crownHolder) int {
+		if a.Crowns != b.Crowns {
+			return b.Crowns - a.Crowns
+		}
+		return strings.Compare(a.UserID, b.UserID)
+	})
+	return board
+}
+
+func (b *Bot) onCrowns(d discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
+	if e.GuildID() == nil {
+		return notInServer(e)
+	}
+	target := e.User()
+	if u, ok := d.OptUser("user"); ok {
+		target = u
+	}
+	if target.Bot {
+		return e.CreateMessage(notice(colorMuted, "Bots don't scrobble", "Pick a person instead.", "").create(true))
+	}
+	if err := e.DeferCreateMessage(false); err != nil {
+		return err
+	}
+	v, ok := b.crownsPage(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest), target.ID, target.EffectiveName(), 1)
+	if !ok {
+		return failPublic(e, v)
+	}
+	return edit(e, v)
+}
+
+// onCrownsPage flips a member's crowns: /crowns/{owner}/{target}/{page}.
+func (b *Bot) onCrownsPage(_ discord.ButtonInteractionData, e *handler.ComponentEvent) error {
+	page, ok, err := ownedPage(e, "/crowns")
+	if !ok || e.GuildID() == nil {
+		return err
+	}
+	target, err := snowflake.Parse(e.Vars["target"])
+	if err != nil {
+		return err
+	}
+	if err := e.DeferUpdateMessage(); err != nil {
+		return err
+	}
+	v, _ := b.crownsPage(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest), target, "", page)
+	return edit(e, v)
+}
+
+type crownsView struct {
+	Owner, Target snowflake.ID
+	Name, Scope   string
+	Private       bool
+	Crowns        []crown
+	Page          int
+	Holders       []crownHolder
+}
+
+func (b *Bot) crownsPage(ctx context.Context, a asker, target snowflake.ID, name string, page int) (view, bool) {
+	board, err := b.crowns(ctx, a.guild.String())
+	if err != nil {
+		return b.indexFailure(err), false
+	}
+	c := crownsView{Owner: a.user, Target: target, Name: name, Scope: b.guildName(ctx, a.rest, *a.guild), Crowns: board.byUser[target.String()], Page: page, Holders: board.holders}
+	for _, h := range board.holders {
+		if h.UserID == target.String() && c.Name == "" {
+			c.Name = h.Name
+		}
+	}
+	if l, err := b.link(ctx, target); err == nil {
+		c.Private = l.IsPrivate
+		if c.Name == "" {
+			c.Name = l.FmUsername
+		}
+	}
+	return renderCrowns(c), true
+}
+
+func renderCrowns(c crownsView) view {
+	who := md(c.Name, 40)
+	if who == "" {
+		who = "<@" + c.Target.String() + ">"
+	}
+	pages := max(1, (len(c.Crowns)+crownsPerPage-1)/crownsPerPage)
+	page := min(c.Page, pages)
+	parts := []discord.ContainerSubComponent{discord.NewTextDisplay(fmt.Sprintf("-# 👑 Crowns · %s\n## %s · %s\n-# artists they play more than anyone else here, with at least %d plays",
+		md(c.Scope, 60), who, plural(len(c.Crowns), "crown"), crownMinPlays))}
+	parts = append(parts, discord.NewSmallSeparator())
+
+	var lines []string
+	from := (page - 1) * crownsPerPage
+	for i, cr := range c.Crowns[from:min(from+crownsPerPage, len(c.Crowns))] {
+		lead := "unchallenged"
+		if cr.Next != "" {
+			lead = fmt.Sprintf("ahead of **%s** by %s", md(cr.Next, 24), num(cr.Plays-cr.NextPlays))
+		}
+		lines = append(lines, fmt.Sprintf("`%d` **%s** · %s · %s", from+i+1, md(cr.Artist, 50), plural(cr.Plays, "play"), lead))
+	}
+	switch {
+	case c.Private:
+		lines = append(lines, "Private profiles hold no crowns.")
+	case len(lines) == 0:
+		lines = append(lines, fmt.Sprintf("No crowns yet: play an artist more than anyone else here, at least %d times.", crownMinPlays))
+	}
+	parts = append(parts, discord.NewTextDisplay(strings.Join(lines, "\n")))
+
+	if len(c.Holders) > 0 {
+		var top []string
+		for i, h := range c.Holders[:min(5, len(c.Holders))] {
+			name := md(h.Name, 24)
+			if h.UserID == c.Target.String() {
+				name = "__" + name + "__"
+			}
+			top = append(top, fmt.Sprintf("%s %s · %s", rankMark(i+1), name, num(h.Crowns)))
+		}
+		parts = append(parts, discord.NewSmallSeparator(), discord.NewTextDisplay("**Most crowns here**\n"+strings.Join(top, "\n")))
+	}
+	if pages > 1 {
+		parts = append(parts, pager(fmt.Sprintf("/crowns/%s/%s", c.Owner, c.Target), page, page < pages))
+	}
+	parts = append(parts, discord.NewTextDisplay("-# Members who have used ahorn here, private profiles left out. Refreshed every few minutes."))
+	return card(0xf5c542, parts...)
+}

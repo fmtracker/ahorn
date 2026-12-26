@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,14 +39,18 @@ func (f *fakeCatalog) count(path string) int {
 }
 
 type fakeUser struct {
-	name      string
-	private   bool
-	history   []fmtracker.Scrobble // newest first
-	top       map[string][]fmtracker.TopItem
-	total     int                       // what femme reports as the user's plays
-	activity  map[string]map[string]int // bucket kind → key → plays
-	noSummary bool                      // femme cannot answer the summary
-	slowTop   time.Duration             // how long each top-list page takes
+	name       string
+	private    bool
+	history    []fmtracker.Scrobble // newest first
+	top        map[string][]fmtracker.TopItem
+	total      int                       // what femme reports as the user's plays
+	activity   map[string]map[string]int // bucket kind → key → plays
+	noSummary  bool                      // femme cannot answer the summary
+	slowTop    time.Duration             // how long each top-list page takes
+	broken     bool                      // femme fails every request about this user
+	neighbours []fmtracker.Neighbour
+	recs       *fmtracker.Recommendations
+	taste      *float64 // the similarity femme gives anyone comparing with this user
 }
 
 func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -79,6 +84,14 @@ func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		u = target
 	}
 	switch {
+	case r.URL.Path == "/oauth/revoke":
+		_ = r.ParseForm()
+		f.revoked[r.PostForm.Get("token")] = true
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("{}"))
+	case u != nil && u.broken && r.URL.Path != "/v1/me":
+		w.WriteHeader(500)
+		_, _ = w.Write([]byte(`{"error":{"code":"server_error","message":"broken"}}`))
 	case r.URL.Path == "/v1/me":
 		if u == nil {
 			w.WriteHeader(401)
@@ -86,6 +99,16 @@ func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		write(fmtracker.User{Username: u.name, IsPrivate: u.private})
+	case r.URL.Path == "/v1/me/neighbours" && u != nil:
+		write(u.neighbours)
+	case r.URL.Path == "/v1/me/recommendations" && u != nil:
+		recs := u.recs
+		if recs == nil {
+			recs = &fmtracker.Recommendations{Status: fmtracker.RecommendationsNotEnoughData}
+		}
+		write(recs)
+	case len(parts) == 4 && parts[1] == "users" && parts[3] == "similarity":
+		write(fmtracker.Similarity{Username: u.name, SharedTaste: u.taste})
 	case len(parts) == 3 && parts[1] == "users":
 		write(fmtracker.Profile{Username: u.name, Totals: fmtracker.Totals{Plays: u.total}})
 	case len(parts) == 5 && parts[3] == "stats" && parts[4] == "summary":
@@ -235,8 +258,8 @@ func TestIndexRebuildAndIncrementalUpdate(t *testing.T) {
 	fake.mu.Lock()
 	fake.revoked["tok-a"] = true
 	fake.mu.Unlock()
-	if err := b.fullIndex(ctx, l); err != nil {
-		t.Fatal(err)
+	if err := b.fullIndex(ctx, l); !errors.Is(err, errRevoked) {
+		t.Fatalf("rebuild with a revoked token = %v, want errRevoked", err)
 	}
 	if _, err := b.link(ctx, 1); err == nil {
 		t.Fatal("revoked link survived")

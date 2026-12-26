@@ -28,12 +28,20 @@ type Store struct {
 	pool *pgxpool.Pool
 }
 
+// defaultMaxConns is the pool size when the URL sets none. pgx's own default, the CPU count with
+// at least 4, is as many connections as the indexer has workers: on a small host its rebuilds
+// could hold them all while commands wait for one.
+const defaultMaxConns = 20
+
 // Open connects to the database at url, a postgres:// URL or key=value string, and applies
 // pending migrations. Pool settings such as pool_max_conns may be given in the URL.
 func Open(ctx context.Context, url string) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("database url: %w", err)
+	}
+	if !strings.Contains(url, "pool_max_conns") {
+		cfg.MaxConns = max(cfg.MaxConns, defaultMaxConns)
 	}
 	return OpenConfig(ctx, cfg)
 }

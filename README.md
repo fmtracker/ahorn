@@ -95,7 +95,22 @@ per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is
 - `/profile [user]` totals, listening time, streaks, all-time favourites and shared taste with
   you, with a chart image: plays per week over 12 weeks and a heatmap of plays per day over 26
   weeks (in UTC; Discord does not tell bots a user's time zone), coloured after their top artist.
-- `/top artists|albums|tracks [period] [user]` paged, with a period menu.
+- `/top artists|albums|tracks|genres|countries|years [period] [user]` paged, with a period menu.
+- `/chart [size] [period] [user]` a 3×3 to 5×5 grid of the most played album covers (the last
+  7 days unless asked), with a period menu.
+- `/taste user [period]` your top artists next to theirs, the ones you share, femme's taste
+  score and the genres you share or don't.
+- `/server artists|albums|tracks` what the server's members play the most, from the index, with
+  a menu opening Who Knows for any entry.
+- `/crowns [user]` artists someone plays more than anyone else in the server (30 plays at
+  least), who comes next, and the members with the most crowns.
+- `/plays artist|album|track [name] [user]` a play count, its share of all plays and its ranks.
+- `/pace [goal] [user]` when the next milestone (or `goal`) comes at the last 30 days' pace.
+- `/year [year] [user]` a year in review: totals and the change on the year before, top
+  artists, albums, tracks and genres, the busiest month and the best streak.
+- `/recommend [kind]` femme's suggestions of artists or tracks you haven't played.
+- `/neighbours` the FmTracker users with the closest taste; those on ahorn can be compared
+  with `/taste` from its menu. Their Discord accounts are never shown.
 - `/login` links an account through femme's OAuth device flow (scope `read:private`).
 - `/logout` revokes the token and unlinks.
 - `/update` re-reads all your plays now, such as after syncing or importing history.
@@ -121,7 +136,10 @@ fetched four at a time; about 25 s for a 160k-play library) once a day, new
 plays from their history every 15 minutes, and your own counts before any command that shows
 them. History only shows plays newer than the last one counted, so each update also compares
 femme's play total with the index's: plays synced or imported with past dates, or deleted ones,
-trigger a full rebuild right away. `/update` rebuilds on demand. "In this server" means members ahorn has seen use a command there (it runs without the
+trigger a full rebuild right away. Each update also checks femme's privacy setting, so a profile
+made private leaves other people's lists within minutes. A link whose index work keeps failing
+backs off (a minute, doubling, up to 6 hours) instead of holding up the queue. `/update`
+rebuilds on demand. "In this server" means members ahorn has seen use a command there (it runs without the
 privileged members intent); members unseen for a week are checked with Discord and forgotten
 once they've left.
 
@@ -134,12 +152,18 @@ cover what the count cannot see. The owner's view of a private profile is cached
 everyone else's. Concurrent commands asking the same thing share one request. Now playing and
 recent plays are always live. Each process has its own cache.
 
+Server charts and crowns sum every member's counts, so they are kept for 5 minutes per server;
+`/chart` images are kept as long as the list they show.
+
 Charts use [Manrope](https://github.com/googlefonts/manrope) (SIL Open Font License,
 `internal/chart/fonts/OFL.txt`).
 
 ## Scaling
 
-- interactions run concurrently; no gateway intents and no caches.
+- interactions run concurrently; no gateway intents and no caches. each one stops working after
+  14 minutes, before its Discord token expires.
+- the database pool holds 20 connections unless the URL sets `pool_max_conns`, so the indexer's
+  workers cannot take every connection from commands.
 - shards are auto-scaled. to split them across processes set `DISCORD_SHARD_COUNT`
   and `DISCORD_SHARD_IDS` per process, on any number of hosts sharing one PostgreSQL.
   migrations wait for each other on an advisory lock.

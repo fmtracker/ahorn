@@ -28,12 +28,24 @@ const (
 	kindArtist kind = iota
 	kindAlbum
 	kindTrack
+	// Only in top lists: femme ranks them, the index never counts them.
+	kindGenre
+	kindCountry
+	kindYear
 )
 
-func (k kind) String() string { return [...]string{"artist", "album", "track"}[k] }
+func (k kind) String() string {
+	return [...]string{"artist", "album", "track", "genre", "country", "year"}[k]
+}
+
+// plural is the kind's name in a list's title: "artists", "countries".
+func (k kind) plural() string {
+	return [...]string{"artists", "albums", "tracks", "genres", "countries", "years"}[k]
+}
 
 func (k kind) top() fmtracker.TopKind {
-	return [...]fmtracker.TopKind{fmtracker.TopArtists, fmtracker.TopAlbums, fmtracker.TopTracks}[k]
+	return [...]fmtracker.TopKind{fmtracker.TopArtists, fmtracker.TopAlbums, fmtracker.TopTracks,
+		fmtracker.TopGenres, fmtracker.TopCountries, fmtracker.TopYears}[k]
 }
 
 const (
@@ -93,7 +105,6 @@ func (b *Bot) RunIndexer(ctx context.Context) {
 }
 
 func (b *Bot) indexDue(ctx context.Context) {
-	b.pruneSeen()
 	if b.ops.indexPaused.Load() {
 		return
 	}
@@ -102,22 +113,22 @@ func (b *Bot) indexDue(ctx context.Context) {
 		b.ops.passTook.Store(int64(time.Since(now)))
 		b.ops.passEnded.Store(time.Now().UnixNano())
 	}()
-	full, err := b.Store.LinksDueFull(ctx, store.LinksDueFullParams{Before: now.Add(-fullEvery).Unix(), Lim: fullPerTick})
+	full, err := b.Store.LinksDueFull(ctx, store.LinksDueFullParams{Before: now.Add(-fullEvery).Unix(), Now: now.Unix(), Lim: fullPerTick})
 	if err != nil {
 		b.Log.Error("list links to index", "err", err)
 		return
 	}
-	update, err := b.Store.LinksDueUpdate(ctx, store.LinksDueUpdateParams{Before: now.Add(-updateEvery).Unix(), Lim: updatePerTick})
+	update, err := b.Store.LinksDueUpdate(ctx, store.LinksDueUpdateParams{Before: now.Add(-updateEvery).Unix(), Now: now.Unix(), Lim: updatePerTick})
 	if err != nil {
 		b.Log.Error("list links to update", "err", err)
 		return
 	}
 	jobs := make(chan func(), len(full)+len(update))
 	for _, l := range full {
-		jobs <- func() { b.logIndexErr(l, b.fullIndex(ctx, l)) }
+		jobs <- func() { b.jobDone(ctx, l, b.fullIndex(ctx, l)) }
 	}
 	for _, l := range update {
-		jobs <- func() { b.logIndexErr(l, b.updateIndex(ctx, l)) }
+		jobs <- func() { b.jobDone(ctx, l, b.updateIndex(ctx, l)) }
 	}
 	close(jobs)
 	b.ops.indexJobs.Add(int64(len(full) + len(update)))
@@ -132,14 +143,49 @@ func (b *Bot) indexDue(ctx context.Context) {
 	wg.Wait()
 }
 
+// indexFailure reports whether err is a real failure, worth logging and backing off from, rather
+// than work already done elsewhere, a link that is gone or changed, or shutting down.
+func indexFailure(err error) bool {
+	return err != nil && !errors.Is(err, errBusy) && !errors.Is(err, errRevoked) &&
+		!errors.Is(err, errLinkChanged) && !errors.Is(err, context.Canceled)
+}
+
 func (b *Bot) logIndexErr(l store.Link, err error) {
-	if err != nil && !errors.Is(err, errBusy) && !errors.Is(err, context.Canceled) {
+	if indexFailure(err) {
 		b.ops.indexFailed.Add(1)
 		b.Log.Warn("index user", "user", l.DiscordUserID, "err", err)
 	}
 }
 
-var errBusy = errors.New("already being indexed")
+// Backoff after a failed index job: a minute, doubling per failure in a row, at most retryMax.
+const retryMax = 6 * time.Hour
+
+func retryDelay(failures int32) time.Duration {
+	if failures >= 9 { // 2⁹ minutes is past retryMax already
+		return retryMax
+	}
+	return min(time.Minute<<failures, retryMax)
+}
+
+// jobDone logs an indexer job's failure and backs the link off, so links that keep failing do not
+// take the queue's first places on every pass.
+func (b *Bot) jobDone(ctx context.Context, l store.Link, err error) {
+	b.logIndexErr(l, err)
+	if !indexFailure(err) {
+		return
+	}
+	retry := time.Now().Add(retryDelay(l.IndexFailures)).Unix()
+	if err := b.Store.IndexFailed(context.WithoutCancel(ctx), store.IndexFailedParams{
+		RetryAt: retry, DiscordUserID: l.DiscordUserID, AccessToken: l.AccessToken,
+	}); err != nil {
+		b.Log.Warn("record index failure", "user", l.DiscordUserID, "err", err)
+	}
+}
+
+var (
+	errBusy    = errors.New("already being indexed")
+	errRevoked = errors.New("femme no longer knows the token")
+)
 
 // freshen brings a viewer's own counts up to date before they are shown, best effort.
 func (b *Bot) freshen(ctx context.Context, l store.Link) {
@@ -176,15 +222,8 @@ func (b *Bot) fullIndex(ctx context.Context, l store.Link) error {
 	defer release()
 
 	api := b.API.WithToken(l.AccessToken)
-	me, err := api.Me(ctx)
-	switch {
-	case errors.Is(err, fmtracker.ErrUnauthorized):
-		// Revoked on femme: the link and, by cascade, its index go.
-		return b.Store.DeleteLinkWithToken(ctx, store.DeleteLinkWithTokenParams{DiscordUserID: l.DiscordUserID, AccessToken: l.AccessToken})
-	case errors.Is(err, fmtracker.ErrForbidden):
-		// A token that may read but not tell whose it is: keep what the link knows.
-		me = &fmtracker.User{Username: l.FmUsername, IsPrivate: l.IsPrivate}
-	case err != nil:
+	me, err := b.account(ctx, api, l)
+	if err != nil {
 		return err
 	}
 	// The total and the newest play before reading the lists; later plays are counted by updates.
@@ -245,13 +284,30 @@ func (b *Bot) fullIndex(ctx context.Context, l store.Link) error {
 		_, err = q.CopyPlays(ctx, counts)
 		return err
 	})
-	if errors.Is(err, errLinkChanged) {
-		return nil // unlinked or linked again meanwhile; the new link gets its own rebuild
-	}
-	return err
+	return err // errLinkChanged: unlinked or linked again meanwhile; the new link gets its own rebuild
 }
 
 var errLinkChanged = errors.New("link changed while indexing")
+
+// account is whose a link's token is, as femme says now. A token femme no longer knows drops the
+// link, and its index by cascade, with errRevoked. A token that may read but not tell whose it is
+// keeps what the link knows.
+func (b *Bot) account(ctx context.Context, api *fmtracker.Client, l store.Link) (*fmtracker.User, error) {
+	me, err := api.Me(ctx)
+	switch {
+	case errors.Is(err, fmtracker.ErrUnauthorized):
+		if _, err := b.Store.DeleteLinkWithToken(ctx, store.DeleteLinkWithTokenParams{DiscordUserID: l.DiscordUserID, AccessToken: l.AccessToken}); err != nil {
+			return nil, err
+		}
+		b.Log.Info("dropped revoked link", "user", l.DiscordUserID)
+		return nil, errRevoked
+	case errors.Is(err, fmtracker.ErrForbidden):
+		return &fmtracker.User{Username: l.FmUsername, IsPrivate: l.IsPrivate}, nil
+	case err != nil:
+		return nil, err
+	}
+	return me, nil
+}
 
 // updateIndex counts the plays since the cursor.
 func (b *Bot) updateIndex(ctx context.Context, l store.Link) error {
@@ -260,6 +316,20 @@ func (b *Bot) updateIndex(ctx context.Context, l store.Link) error {
 		return errBusy
 	}
 	api := b.API.WithToken(l.AccessToken)
+	// The privacy setting on every update, not only daily: a profile made private leaves other
+	// people's lists within minutes.
+	me, err := b.account(ctx, api, l)
+	if err != nil {
+		release()
+		return err
+	}
+	if me.IsPrivate != l.IsPrivate {
+		if err := b.Store.SetPrivate(ctx, store.SetPrivateParams{IsPrivate: me.IsPrivate, DiscordUserID: l.DiscordUserID, AccessToken: l.AccessToken}); err != nil {
+			release()
+			return err
+		}
+		l.IsPrivate = me.IsPrivate
+	}
 	// femme's total first: plays arriving after it can only make the new ones more, not fewer.
 	profile, err := api.Profile(ctx, l.FmUsername)
 	if err != nil {

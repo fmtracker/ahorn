@@ -94,6 +94,8 @@ var (
 		discord.InteractionContextTypeBotDM,
 		discord.InteractionContextTypePrivateChannel,
 	}
+	// Server charts mean nothing in DMs.
+	inServers   = []discord.InteractionContextType{discord.InteractionContextTypeGuild}
 	installable = []discord.ApplicationIntegrationType{
 		discord.ApplicationIntegrationTypeGuildInstall,
 		discord.ApplicationIntegrationTypeUserInstall,
@@ -102,6 +104,18 @@ var (
 
 func userOption(description string) []discord.ApplicationCommandOption {
 	return []discord.ApplicationCommandOption{discord.ApplicationCommandOptionUser{Name: "user", Description: description}}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func serverSubcommands() []discord.ApplicationCommandOption {
+	var subs []discord.ApplicationCommandOption
+	for _, k := range []kind{kindArtist, kindAlbum, kindTrack} {
+		subs = append(subs, discord.ApplicationCommandOptionSubCommand{
+			Name: k.plural(), Description: fmt.Sprintf("The %s this server's members play the most", k.plural()),
+		})
+	}
+	return subs
 }
 
 func nameOption(k kind) discord.ApplicationCommandOption {
@@ -137,9 +151,16 @@ func overviewCommand(k kind) discord.SlashCommandCreate {
 // when no developer is configured.
 func Commands(dev bool) []discord.ApplicationCommandCreate {
 	topSubs := []discord.ApplicationCommandOption{}
-	for _, what := range []string{"artists", "albums", "tracks"} {
+	for k := kindArtist; k <= kindYear; k++ {
+		about := "Most played " + k.plural()
+		switch k {
+		case kindCountry:
+			about = "Countries of the artists you play the most"
+		case kindYear:
+			about = "Release years you play the most"
+		}
 		topSubs = append(topSubs, discord.ApplicationCommandOptionSubCommand{
-			Name: what, Description: "Most played " + what,
+			Name: k.plural(), Description: about,
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{Name: "period", Description: "Time span (defaults to all time)", Choices: periodChoices()},
 				discord.ApplicationCommandOptionUser{Name: "user", Description: "Whose top list (defaults to you)"},
@@ -216,6 +237,85 @@ func Commands(dev bool) []discord.ApplicationCommandCreate {
 			Contexts:         everywhere,
 		},
 		discord.SlashCommandCreate{
+			Name:        "chart",
+			Description: "A grid of your most played album covers",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionInt{Name: "size", Description: "How many covers a side (defaults to 3×3)", Choices: collageSizeChoices()},
+				discord.ApplicationCommandOptionString{Name: "period", Description: "Time span (defaults to the last 7 days)", Choices: periodChoices()},
+				discord.ApplicationCommandOptionUser{Name: "user", Description: "Whose chart (defaults to you)"},
+			},
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
+		discord.SlashCommandCreate{
+			Name:        "taste",
+			Description: "Compare your taste with someone else's",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionUser{Name: "user", Description: "Who to compare with", Required: true},
+				discord.ApplicationCommandOptionString{Name: "period", Description: "Time span of the top artists (defaults to all time)", Choices: periodChoices()},
+			},
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
+		discord.SlashCommandCreate{
+			Name:             "server",
+			Description:      "What this server's members play the most",
+			Options:          serverSubcommands(),
+			IntegrationTypes: installable,
+			Contexts:         inServers,
+		},
+		discord.SlashCommandCreate{
+			Name:             "crowns",
+			Description:      "Artists someone plays more than anyone else in this server",
+			Options:          userOption("Whose crowns (defaults to you)"),
+			IntegrationTypes: installable,
+			Contexts:         inServers,
+		},
+		discord.SlashCommandCreate{
+			Name:             "plays",
+			Description:      "How often you or someone else played an artist, album or track",
+			Options:          playsSubcommands(),
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
+		discord.SlashCommandCreate{
+			Name:        "pace",
+			Description: "When you'll reach your next play milestone at your current pace",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionInt{Name: "goal", Description: "A play count to reach (defaults to the next milestone)", MinValue: ptr(1)},
+				discord.ApplicationCommandOptionUser{Name: "user", Description: "Whose pace (defaults to you)"},
+			},
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
+		discord.SlashCommandCreate{
+			Name:        "year",
+			Description: "A year in review: totals, favourites, genres and the busiest month",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionInt{Name: "year", Description: "Which year (defaults to this one)", MinValue: ptr(firstYear)},
+				discord.ApplicationCommandOptionUser{Name: "user", Description: "Whose year (defaults to you)"},
+			},
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
+		discord.SlashCommandCreate{
+			Name:        "recommend",
+			Description: "Artists or tracks you haven't played yet, from your taste",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionString{Name: "kind", Description: "Artists or tracks (defaults to artists)", Choices: []discord.ApplicationCommandOptionChoiceString{
+					{Name: "Artists", Value: string(fmtracker.RecommendArtists)}, {Name: "Tracks", Value: string(fmtracker.RecommendTracks)},
+				}},
+			},
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
+		discord.SlashCommandCreate{
+			Name:             "neighbours",
+			Description:      "FmTracker users whose taste is closest to yours",
+			IntegrationTypes: installable,
+			Contexts:         everywhere,
+		},
+		discord.SlashCommandCreate{
 			Name:             "bot-stats",
 			Description:      "How ahorn and the services behind it are doing",
 			IntegrationTypes: installable,
@@ -237,11 +337,10 @@ func Commands(dev bool) []discord.ApplicationCommandCreate {
 }
 
 func (b *Bot) Register(r *handler.Mux) {
-	r.Error(func(e *handler.InteractionEvent, err error) {
-		b.ops.failures.Add(1)
-		b.Log.Error("interaction failed", "type", e.Type(), "user", e.User().ID, "err", err)
-	})
-	r.Use(b.seeMembers, b.observe)
+	r.Error(b.onError)
+	// The deadline first, so it covers the others; maintenance before the sighting's database
+	// write, so it still answers while the database is slow or down.
+	r.Use(b.deadline, b.observe, b.seeMembers)
 	r.SlashCommand("/fm", b.onFM)
 	r.SlashCommand("/recent", b.onRecent)
 	r.SlashCommand("/login", b.onLogin)
@@ -255,7 +354,22 @@ func (b *Bot) Register(r *handler.Mux) {
 	r.SlashCommand("/profile", b.onProfile)
 	r.SlashCommand("/top", b.onTop)
 	r.SlashCommand("/update", b.onUpdate)
-	for _, path := range []string{"/whoknows", "/globalwhoknows", "/artist", "/album", "/track"} {
+	r.SlashCommand("/chart", b.onChart)
+	r.SelectMenuComponent("/chartp/{owner}/{target}/{size}", b.onChartPeriod)
+	r.SlashCommand("/taste", b.onTaste)
+	r.SelectMenuComponent("/nbtaste", b.onNeighbourTaste)
+	r.SlashCommand("/server", b.onServer)
+	r.ButtonComponent("/srv/{owner}/{kind}/{page}", b.onServerPage)
+	r.SelectMenuComponent("/srvwk/{kind}", b.onServerWhoKnows)
+	r.SlashCommand("/crowns", b.onCrowns)
+	r.ButtonComponent("/crowns/{owner}/{target}/{page}", b.onCrownsPage)
+	r.SlashCommand("/plays", b.onPlays)
+	r.SlashCommand("/pace", b.onPace)
+	r.SlashCommand("/year", b.onYear)
+	r.SlashCommand("/recommend", b.onRecommend)
+	r.SelectMenuComponent("/recov/{kind}", b.onRecommendPick)
+	r.SlashCommand("/neighbours", b.onNeighbours)
+	for _, path := range []string{"/whoknows", "/globalwhoknows", "/artist", "/album", "/track", "/plays"} {
 		r.Autocomplete(path, b.onAutocomplete)
 	}
 	r.ButtonComponent("/recent/{owner}/{target}/{page}/{cursor}", b.onRecentPage)
@@ -267,6 +381,43 @@ func (b *Bot) Register(r *handler.Mux) {
 	r.SlashCommand("/bot-stats", b.onBotStats)
 	r.ButtonComponent("/botstats", b.onBotStatsRefresh)
 	b.registerDev(r)
+}
+
+// interactionDeadline bounds an interaction's work: its token lasts 15 minutes, after which nothing
+// it does can be shown. disgo gives every interaction a context that is never cancelled.
+const interactionDeadline = 14 * time.Minute
+
+func (b *Bot) deadline(next handler.Handler) handler.Handler {
+	return func(e *handler.InteractionEvent) error {
+		parent := e.Ctx
+		ctx, cancel := context.WithTimeout(parent, interactionDeadline)
+		defer cancel()
+		e.Ctx = ctx
+		err := next(e)
+		e.Ctx = parent // the error handler still answers after this returns
+		return err
+	}
+}
+
+// onError logs a failed interaction and tells the user, so a deferred "thinking…" never hangs.
+// Unanswered, the answer is private; answered, a command's response is replaced, and a button or
+// form gets a private note rather than losing the message it is on.
+func (b *Bot) onError(e *handler.InteractionEvent, err error) {
+	b.ops.failures.Add(1)
+	b.Log.Error("interaction failed", "type", e.Type(), "user", e.User().ID, "err", err)
+	if e.Type() == discord.InteractionTypeAutocomplete {
+		return
+	}
+	v := errorCard("Something went wrong", "Try again in a moment.")
+	if e.CreateMessage(v.create(true)) == nil {
+		return
+	}
+	switch e.Type() {
+	case discord.InteractionTypeComponent, discord.InteractionTypeModalSubmit:
+		_, _ = e.CreateFollowupMessage(v.create(true))
+	default:
+		_, _ = e.UpdateInteractionResponse(v.update())
+	}
 }
 
 // interaction is what command and component events have in common.
@@ -339,7 +490,7 @@ func (b *Bot) revoked(ctx context.Context, rd reader) bool {
 	if _, err := rd.api.Me(ctx); !errors.Is(err, fmtracker.ErrUnauthorized) {
 		return false
 	}
-	if err := b.Store.DeleteLinkWithToken(ctx, store.DeleteLinkWithTokenParams{
+	if _, err := b.Store.DeleteLinkWithToken(ctx, store.DeleteLinkWithTokenParams{
 		DiscordUserID: rd.owner.String(), AccessToken: rd.token,
 	}); err != nil {
 		b.Log.Error("drop revoked link", "user", rd.owner, "err", err)

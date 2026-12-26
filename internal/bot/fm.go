@@ -144,7 +144,7 @@ func renderPlaying(p playing) view {
 		v := card(accent,
 			discord.NewMediaGallery(discord.MediaGalleryItem{
 				Media:       discord.UnfurledMediaItem{URL: "attachment://" + canvasFile},
-				Description: p.Track + " by " + p.Artist,
+				Description: clip(p.Track+" by "+p.Artist, maxAltText),
 			}),
 			discord.NewTextDisplay("-# "+state+" · "+strings.Join(meta, " · ")),
 			recent,
