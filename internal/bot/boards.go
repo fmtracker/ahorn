@@ -2,12 +2,14 @@ package bot
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"strings"
 
 	"github.com/disgoorg/disgo/discord"
 
 	"github.com/elisiei/ahorn/internal/canvas"
+	"github.com/elisiei/ahorn/internal/fonts"
 )
 
 // canvas:true answers a social view with an image card instead of text: the same figures as a
@@ -60,6 +62,20 @@ func boardAlt(bd canvas.Board) string {
 		parts = append(parts, entry)
 	}
 	return strings.Join(parts, ". ")
+}
+
+// artistLang is the language an artist's names are in, from their country, for the Han characters
+// of names that do not tell their own (see fonts.Lang). femme's answer is cached like the
+// catalog's; Unknown when it does not know the country.
+func (b *Bot) artistLang(ctx context.Context, artistID int64) fonts.Lang {
+	if artistID == 0 {
+		return fonts.Unknown
+	}
+	info, err := b.catalog(ctx, item{Kind: kindArtist, ID: artistID})
+	if err != nil {
+		return fonts.Unknown
+	}
+	return fonts.LangOfCountry(info.Country)
 }
 
 // coverAccent is a cover's colour, or the brand's without one.

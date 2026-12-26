@@ -182,8 +182,15 @@ The social commands (`/whoknows`, `/globalwhoknows`, `/server`, `/crowns`, `/tas
 and menus under it; their pages stay images. Images are drawn a few at a time, as many as there
 are CPUs, so a burst of them cannot slow every other command.
 
-Every image is set in [Manrope](https://github.com/googlefonts/manrope) (SIL Open Font License,
-`internal/fonts/OFL.txt`).
+Every image is set in [Manrope](https://github.com/googlefonts/manrope). What Manrope lacks is
+filled in character by character: [Noto Sans](https://notofonts.github.io/) for the rest of
+Latin, Greek and Cyrillic (such as Kazakh, Tatar or Bashkir letters), and Noto Sans JP, SC and
+KR for Japanese, Chinese and Korean. Han characters take the shapes of their language: Hangul
+means Korean, kana Japanese, and characters only Simplified Chinese has mean Chinese. Pure Han
+that tells nothing, such as 米津玄師, follows the other names in the same row, tile or card, then
+the artist's country on `/fm` and Who Knows images, and is Japanese otherwise. All fonts are
+under the SIL Open Font License (`internal/fonts/*-OFL.txt`); the CJK fonts add about 36 MB to
+the binary.
 
 ## Scaling
 

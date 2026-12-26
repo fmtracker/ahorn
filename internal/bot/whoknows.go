@@ -267,7 +267,13 @@ func (b *Bot) whoKnows(ctx context.Context, a asker, k kind, query string, globa
 		}
 	}
 	if a.canvas {
-		return b.board(whoKnowsBoard(w), coverAccent(w.Cover), whoKnowsButtons(w)), true
+		bd := whoKnowsBoard(w)
+		artist := w.Item.ArtistR.ID
+		if w.Item.Kind == kindArtist {
+			artist = w.Item.ID
+		}
+		bd.Lang = b.artistLang(ctx, artist)
+		return b.board(bd, coverAccent(w.Cover), whoKnowsButtons(w)), true
 	}
 	return fitted(w.Site, func(s site) view { w.Site = s; return renderWhoKnows(w) }), true
 }

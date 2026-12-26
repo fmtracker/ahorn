@@ -20,6 +20,7 @@ import (
 	_ "golang.org/x/image/webp"
 
 	"github.com/elisiei/ahorn/internal/chart"
+	"github.com/elisiei/ahorn/internal/fonts"
 )
 
 // Decode reads a cover.
@@ -337,6 +338,7 @@ func Fit(face font.Face, s string, width fixed.Int26_6) string { return chart.Fi
 
 // Text draws s with its baseline at (x, y) and returns where it ends.
 func Text(dst draw.Image, face font.Face, x, y int, c color.Color, s string) int {
+	face = fonts.For(face, s) // Japanese Han forms for Japanese text
 	d := font.Drawer{Dst: dst, Src: image.NewUniform(c), Face: face, Dot: fixed.P(x, y)}
 	d.DrawString(s)
 	return d.Dot.X.Ceil()
@@ -344,13 +346,13 @@ func Text(dst draw.Image, face font.Face, x, y int, c color.Color, s string) int
 
 // TextRight draws s ending at right, baseline at y, and returns where it starts.
 func TextRight(dst draw.Image, face font.Face, right, y int, c color.Color, s string) int {
-	x := right - font.MeasureString(face, s).Ceil()
+	x := right - Width(face, s)
 	Text(dst, face, x, y, c, s)
 	return x
 }
 
 // Width is how wide s is drawn, in whole pixels.
-func Width(face font.Face, s string) int { return font.MeasureString(face, s).Ceil() }
+func Width(face font.Face, s string) int { return font.MeasureString(fonts.For(face, s), s).Ceil() }
 
 // pngBuffers lets encoders reuse their compressor and rows.
 var pngBuffers pngPool

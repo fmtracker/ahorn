@@ -53,17 +53,20 @@ type line struct {
 
 // face is the line's font at its size; each render has its own, as faces are not safe for
 // concurrent use.
-func (l line) face() font.Face {
+func (l line) face(lang fonts.Lang) font.Face {
 	if l.semibold {
-		return fonts.Face(fonts.SemiBold, l.size)
+		return fonts.FaceIn(fonts.SemiBold, l.size, lang)
 	}
-	return fonts.Face(fonts.Medium, l.size)
+	return fonts.FaceIn(fonts.Medium, l.size, lang)
 }
 
 // FM is what the card shows.
 type FM struct {
 	Cover                     []byte // JPEG, PNG or WebP
 	Name, Artist, Album, User string
+	// Lang is the language of names whose own characters do not tell, such as the artist's
+	// country gives; Unknown takes it from the other names. See fonts.Lang.
+	Lang fonts.Lang
 }
 
 // Render draws the card as PNG. The same input always gives the same image.
@@ -79,11 +82,15 @@ func Render(f FM) ([]byte, error) {
 	shadeLeft(img)
 	canvas.DrawRounded(img, cover, image.Rect(coverX, coverY, coverX+coverSize, coverY+coverSize), coverRadius)
 
-	text(img, userLine, "@"+f.User)
-	text(img, nameLine, f.Name)
-	text(img, artistLine, f.Artist)
+	lang := f.Lang
+	if lang == fonts.Unknown {
+		lang = fonts.Hint(f.Name, f.Artist, f.Album, f.User)
+	}
+	text(img, userLine, lang, "@"+f.User)
+	text(img, nameLine, lang, f.Name)
+	text(img, artistLine, lang, f.Artist)
 	if f.Album != "" {
-		text(img, albumLine, f.Album)
+		text(img, albumLine, lang, f.Album)
 	}
 	return canvas.PNG(canvas.ClipRounded(img, radius))
 }
@@ -165,8 +172,8 @@ func shadeLeft(img *image.RGBA) {
 	}
 }
 
-func text(dst *image.RGBA, l line, s string) {
-	face := l.face()
+func text(dst *image.RGBA, l line, lang fonts.Lang, s string) {
+	face := l.face(lang)
 	y := int(l.y)
 	if l.top {
 		y += face.Metrics().Ascent.Ceil()

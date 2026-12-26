@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"golang.org/x/image/font"
+	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
 
 	"github.com/elisiei/ahorn/internal/fonts"
@@ -26,6 +27,9 @@ type Board struct {
 	Empty    string // in place of rows when there are none
 	Footer   string
 	Legend   []Legend // what the two colours of rows with two figures stand for
+	// Lang is the language of names whose own characters do not tell, such as an artist's
+	// country gives; Unknown takes it from the board's other text. See fonts.Lang.
+	Lang fonts.Lang
 }
 
 // Row is one entry of a board.
@@ -79,10 +83,13 @@ type boardFaces struct {
 	kicker, title, subtitle, stats, name, sub, note, value, rank, footer font.Face
 }
 
-func newBoardFaces() boardFaces {
+// newBoardFaces are the board's faces, the heading's with lang as the language of its names that
+// do not tell their own; rows and the footer are independent of it.
+func newBoardFaces(lang fonts.Lang) boardFaces {
+	heading := func(f *opentype.Font, size float64) font.Face { return fonts.FaceIn(f, size, lang) }
 	return boardFaces{
-		kicker: fonts.Face(fonts.SemiBold, 14), title: fonts.Face(fonts.Bold, 40), subtitle: fonts.Face(fonts.Medium, 20),
-		stats: fonts.Face(fonts.SemiBold, 17), name: fonts.Face(fonts.SemiBold, 19), sub: fonts.Face(fonts.Medium, 16),
+		kicker: heading(fonts.SemiBold, 14), title: heading(fonts.Bold, 40), subtitle: heading(fonts.Medium, 20),
+		stats: heading(fonts.SemiBold, 17), name: fonts.Face(fonts.SemiBold, 19), sub: fonts.Face(fonts.Medium, 16),
 		note: fonts.Face(fonts.Medium, 15), value: fonts.Face(fonts.Bold, 19), rank: fonts.Face(fonts.Bold, 15),
 		footer: fonts.Face(fonts.Medium, 15),
 	}
@@ -95,7 +102,7 @@ func Render(b Board) ([]byte, error) {
 		cover, _ = Decode(b.Cover) // a cover that cannot be read is left out
 	}
 	accent := Vivid(b.Accent)
-	f := newBoardFaces()
+	f := newBoardFaces(b.lang())
 
 	// Heights first: the heading, the rows, the footer.
 	textRight := boardW - boardPad
@@ -195,6 +202,11 @@ func Render(b Board) ([]byte, error) {
 }
 
 func drawRow(img *image.RGBA, f boardFaces, r Row, box image.Rectangle, accent color.RGBA) {
+	// A row's names belong together: one that tells its language tells it for the others, such
+	// as kana in the subtitle for a name in kanji alone. Rows are not one another's.
+	if lang := r.lang(); lang != fonts.Unknown {
+		f.name, f.sub, f.note = fonts.In(f.name, lang), fonts.In(f.sub, lang), fonts.In(f.note, lang)
+	}
 	fill := faded(0.05)
 	if r.Highlight {
 		fill = tint(accent, 0.2)
@@ -264,6 +276,7 @@ func drawRow(img *image.RGBA, f boardFaces, r Row, box image.Rectangle, accent c
 
 // spaced draws s with tracking pixels between letters, as small capitals read cramped otherwise.
 func spaced(dst draw.Image, face font.Face, x, y int, c color.Color, s string, tracking float64) {
+	face = fonts.For(face, s)
 	d := font.Drawer{Dst: dst, Src: image.NewUniform(c), Face: face, Dot: fixed.P(x, y)}
 	for _, r := range s {
 		d.DrawString(string(r))
@@ -309,3 +322,15 @@ func shadeDown(img *image.RGBA, top, bottom float64) {
 		}
 	}
 }
+
+// lang is the language of the heading's names that do not tell their own: Lang, else the first
+// the heading's other text tells. Rows are each their own: see drawRow.
+func (b Board) lang() fonts.Lang {
+	if b.Lang != fonts.Unknown {
+		return b.Lang
+	}
+	return fonts.Hint(b.Title, b.Subtitle, b.Kicker, b.Stats)
+}
+
+// lang is the language the row's names tell together, Unknown when none does.
+func (r Row) lang() fonts.Lang { return fonts.Hint(r.Name, r.Sub, r.Note) }

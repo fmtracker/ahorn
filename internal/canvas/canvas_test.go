@@ -81,3 +81,36 @@ func TestBoard(t *testing.T) {
 		t.Errorf("two more rows add %d pixels", ht.Height-hs.Height)
 	}
 }
+
+func TestBoardLanguage(t *testing.T) {
+	for _, c := range []struct {
+		b    Board
+		want fonts.Lang
+	}{
+		{Board{Title: "米津玄師", Subtitle: "ハチ"}, fonts.Japanese},
+		{Board{Title: "米津玄師", Rows: []Row{{Name: "ハチ"}}}, fonts.Unknown}, // rows do not tell for the heading
+		{Board{Title: "周杰倫", Stats: "我们的歌"}, fonts.Chinese},
+		{Board{Title: "周杰倫", Lang: fonts.Chinese, Rows: []Row{{Name: "うっせぇわ"}}}, fonts.Chinese},
+		{Board{Title: "Ado"}, fonts.Unknown},
+	} {
+		if got := c.b.lang(); got != c.want {
+			t.Errorf("%q: lang %v, want %v", c.b.Title, got, c.want)
+		}
+	}
+}
+
+func TestRowLanguage(t *testing.T) {
+	for _, c := range []struct {
+		r    Row
+		want fonts.Lang
+	}{
+		{Row{Name: "米津玄師", Sub: "ハチ"}, fonts.Japanese},
+		{Row{Name: "周杰倫", Note: "我们的歌"}, fonts.Chinese},
+		{Row{Name: "아이유", Sub: "直"}, fonts.Korean},
+		{Row{Name: "米津玄師"}, fonts.Unknown},
+	} {
+		if got := c.r.lang(); got != c.want {
+			t.Errorf("%q: %v, want %v", c.r.Name, got, c.want)
+		}
+	}
+}

@@ -54,7 +54,7 @@ func (b *Bot) onFM(d discord.SlashCommandInteractionData, e *handler.CommandEven
 	}
 	if d.Bool("canvas") && np.Track != "" && np.Cover != nil {
 		// Without a cover there is nothing to blur, so the usual card is shown instead.
-		in := fmcard.FM{Cover: np.Cover.Data, Name: np.Track, Artist: np.Artist, User: np.Username}
+		in := fmcard.FM{Cover: np.Cover.Data, Name: np.Track, Artist: np.Artist, User: np.Username, Lang: b.artistLang(e.Ctx, np.ArtistID)}
 		if np.Album != nil {
 			in.Album = np.Album.Title
 		}

@@ -38,6 +38,7 @@ func Collage(tiles []Tile, cols int) ([]byte, error) {
 	rows := (len(tiles) + cols - 1) / cols
 	img := image.NewRGBA(image.Rect(0, 0, cols*TileSize, max(1, rows)*TileSize))
 	draw.Draw(img, img.Bounds(), image.NewUniform(background), image.Point{}, draw.Src)
+
 	faces := collageFaces()
 	scalers := map[int]xdraw.Scaler{}
 	for i, t := range tiles {
@@ -85,6 +86,7 @@ func drawTile(dst *image.RGBA, r image.Rectangle, t Tile, f tileFaces, scalers m
 	const pad = 14
 	width := fixed.I(TileSize - 2*pad)
 	y := r.Max.Y - pad
+	lang := fonts.Hint(t.Title, t.Subtitle)
 	lines := []struct {
 		face font.Face
 		col  color.Color
@@ -98,11 +100,14 @@ func drawTile(dst *image.RGBA, r image.Rectangle, t Tile, f tileFaces, scalers m
 		if l.text == "" {
 			continue
 		}
-		text := Fit(l.face, l.text, width)
+		// A tile's names belong together, as a row's on a board: kana in the title tell a kanji
+		// artist name is Japanese. Tiles are not one another's.
+		face := fonts.For(fonts.In(l.face, lang), l.text)
+		text := Fit(face, l.text, width)
 		// A soft shadow first, for covers busy right under the text.
-		shadow := font.Drawer{Dst: dst, Src: image.NewUniform(color.NRGBA{0, 0, 0, 0x90}), Face: l.face, Dot: fixed.P(r.Min.X+pad+1, y+1)}
+		shadow := font.Drawer{Dst: dst, Src: image.NewUniform(color.NRGBA{0, 0, 0, 0x90}), Face: face, Dot: fixed.P(r.Min.X+pad+1, y+1)}
 		shadow.DrawString(text)
-		d := font.Drawer{Dst: dst, Src: image.NewUniform(l.col), Face: l.face, Dot: fixed.P(r.Min.X+pad, y)}
+		d := font.Drawer{Dst: dst, Src: image.NewUniform(l.col), Face: face, Dot: fixed.P(r.Min.X+pad, y)}
 		d.DrawString(text)
 		y -= l.face.Metrics().Height.Ceil() + 2
 	}
@@ -121,6 +126,7 @@ func placeholder(dst *image.RGBA, r image.Rectangle, title string, face font.Fac
 			break
 		}
 	}
+	face = fonts.For(face, title)
 	w := font.MeasureString(face, initial)
 	d := font.Drawer{Dst: dst, Src: image.NewUniform(color.NRGBA{0xff, 0xff, 0xff, 0x70}), Face: face,
 		Dot: fixed.Point26_6{X: fixed.I(r.Min.X+TileSize/2) - w/2, Y: fixed.I(r.Min.Y + TileSize*52/100)}}
@@ -130,6 +136,7 @@ func placeholder(dst *image.RGBA, r image.Rectangle, title string, face font.Fac
 // Fit shortens s with an ellipsis until it is at most width wide. Runs of spaces become one.
 func Fit(face font.Face, s string, width fixed.Int26_6) string {
 	s = strings.Join(strings.Fields(s), " ")
+	face = fonts.For(face, s) // Japanese Han forms for Japanese text
 	if font.MeasureString(face, s) <= width {
 		return s
 	}
