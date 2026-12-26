@@ -123,17 +123,39 @@ func (b *Bot) setPresence(ctx context.Context, client *disgobot.Client, p presen
 	return b.sendPresence(ctx, client, p)
 }
 
-// sendPresence sends p to every connected shard of this process.
-func (b *Bot) sendPresence(ctx context.Context, client *disgobot.Client, p presence) error {
+// data is p as the gateway's presence message: the whole presence, so nothing of an earlier one
+// stays.
+func (p presence) data() gateway.MessageDataPresenceUpdate {
+	var u gateway.MessageDataPresenceUpdate
+	for _, opt := range p.opts() {
+		opt(&u)
+	}
+	return u
+}
+
+// shardsOf is the shards of this process. disgo's shard manager holds its lock, which is not
+// reentrant, for as long as Shards yields: calling it again inside that loop, as
+// SetPresenceForShard does to find the shard, blocks forever and every shard operation after it.
+// So the shards are copied out first.
+func shardsOf(client *disgobot.Client) []gateway.Gateway {
 	if client == nil || client.ShardManager == nil {
 		return nil
 	}
-	var errs []error
+	var shards []gateway.Gateway
 	for g := range client.ShardManager.Shards() {
+		shards = append(shards, g)
+	}
+	return shards
+}
+
+// sendPresence sends p to every connected shard of this process.
+func (b *Bot) sendPresence(ctx context.Context, client *disgobot.Client, p presence) error {
+	var errs []error
+	for _, g := range shardsOf(client) {
 		if !g.Status().IsConnected() {
 			continue // it gets the presence when it is ready
 		}
-		if err := client.SetPresenceForShard(ctx, g.ShardID(), p.opts()...); err != nil {
+		if err := g.Send(ctx, gateway.OpcodePresenceUpdate, p.data()); err != nil {
 			errs = append(errs, fmt.Errorf("shard %d: %w", g.ShardID(), err))
 		}
 	}
@@ -159,7 +181,11 @@ func (b *Bot) OnReady(e *events.Ready) {
 	if p == (presence{}) {
 		return // never set: Discord's default
 	}
-	if err := e.Client().SetPresenceForShard(ctx, e.ShardID(), p.opts()...); err != nil {
+	shard := e.Client().ShardManager.Shard(e.ShardID())
+	if shard == nil {
+		return
+	}
+	if err := shard.Send(ctx, gateway.OpcodePresenceUpdate, p.data()); err != nil {
 		b.Log.Warn("set presence", "shard", e.ShardID(), "err", err)
 	}
 }

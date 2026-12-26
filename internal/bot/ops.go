@@ -220,13 +220,11 @@ func (b *Bot) snapshot(ctx context.Context, client *disgobot.Client) snapshot {
 		s.Femme.Latency = time.Since(start)
 	})
 	if client != nil {
-		if client.ShardManager != nil {
-			for g := range client.ShardManager.Shards() {
-				st := g.Status()
-				s.Shards = append(s.Shards, shardInfo{ID: g.ShardID(), Status: st.String(), Ready: st.IsConnected(), Latency: g.Latency()})
-			}
-			slices.SortFunc(s.Shards, func(a, b shardInfo) int { return cmp.Compare(a.ID, b.ID) })
+		for _, g := range shardsOf(client) { // copied out: see shardsOf
+			st := g.Status()
+			s.Shards = append(s.Shards, shardInfo{ID: g.ShardID(), Status: st.String(), Ready: st.IsConnected(), Latency: g.Latency()})
 		}
+		slices.SortFunc(s.Shards, func(a, b shardInfo) int { return cmp.Compare(a.ID, b.ID) })
 		if client.Rest != nil {
 			wg.Go(func() {
 				// Approximate counts change slowly; a minute spares Discord's rate limit.
