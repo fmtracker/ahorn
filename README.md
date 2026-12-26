@@ -114,25 +114,22 @@ per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is
 - `/login` links an account through femme's OAuth device flow (scope `read:private`).
 - `/logout` revokes the token and unlinks.
 - `/update` re-reads all your plays now, such as after correcting, importing or syncing history.
-- `/server-profile [nick] [avatar] [banner] [bio] [reset]` ahorn's nickname, avatar, banner and bio in
+- `/bot-profile [nick] [avatar] [banner] [bio] [reset]` ahorn's nickname, avatar, banner and bio in
   the server, for members with Manage Server (Discord offers it to them only, and ahorn checks
-  again); nothing given shows them, `reset` goes back to the global profile. Each change names
-  who made it in the server's audit log.
+  again); nothing given shows them, `reset` goes back to the global profile. Images are
+  attachments, fetched from Discord's own servers only. Each change names who made it in the
+  server's audit log.
 - `/bot-stats` health of ahorn, Discord, femme, the database, the index and caches, privately.
   developers also see the host, database and femme addresses and error details.
 - `/dev [user]` the control panel, only registered when `AHORN_DEV_IDS` lists Discord user IDs
   (`123,456`) and refused to anyone else. pages for users (inspect a link, rebuild, wipe or queue
   its index, forget its servers, unlink), the indexer (run, pause, rebuild everyone), caches,
   the database (analyze, prune), Discord (shards, installs, servers, re-sync commands), femme,
-  the runtime (GC, log level, shut down) and pending sign-ins, plus a maintenance mode that turns
+  the bot's presence (status, and an activity set in a form), the runtime (GC, log level, shut
+  down) and pending sign-ins, plus a maintenance mode that turns
   everyone else away with a message. risky actions ask first and every action is logged. caches,
-  pause, maintenance and sign-ins are per process.
-- `/bot-profile show|username|avatar|banner|about|presence|server` the bot's own profile, for the
-  same developers: its username, avatar and banner, its about me, its status and activity, and
-  its nickname, avatar, banner and bio in one server (`reset` removes an image or everything
-  set for the server). Images are attachments, fetched from Discord's own servers only. The
-  presence is kept in the database and sent to every shard, again whenever one connects, and
-  other processes follow it within a minute.
+  pause, maintenance and sign-ins are per process. the presence is kept in the database, sent
+  to every shard and again whenever one connects; other processes follow it within a minute.
 
 Names link to the [FmTracker website](https://fm.elisiei.cc) (`FMTRACKER_WEB_URL`; set it empty
 for none): usernames to their profile, artists, albums, tracks and genres to their pages, and

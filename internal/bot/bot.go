@@ -327,7 +327,7 @@ func Commands(dev bool) []discord.ApplicationCommandCreate {
 			IntegrationTypes: installable,
 			Contexts:         everywhere,
 		},
-		serverProfileCommand(),
+		botProfileCommand(),
 		discord.SlashCommandCreate{
 			Name:             "bot-stats",
 			Description:      "How ahorn and the services behind it are doing",
@@ -344,7 +344,7 @@ func Commands(dev bool) []discord.ApplicationCommandCreate {
 			},
 			IntegrationTypes: installable,
 			Contexts:         everywhere,
-		}, botProfileCommand())
+		})
 	}
 	return cmds
 }
@@ -393,7 +393,7 @@ func (b *Bot) Register(r *handler.Mux) {
 	r.ButtonComponent("/ov/{kind}/{id}", b.onOverviewButton)
 	r.ButtonComponent("/top/{owner}/{target}/{kind}/{period}/{page}", b.onTopButton)
 	r.SelectMenuComponent("/topp/{owner}/{target}/{kind}", b.onTopPeriod)
-	r.SlashCommand("/server-profile", b.onServerProfile)
+	r.SlashCommand("/bot-profile", b.onBotProfile)
 	r.SlashCommand("/bot-stats", b.onBotStats)
 	r.ButtonComponent("/botstats", b.onBotStatsRefresh)
 	b.registerDev(r)

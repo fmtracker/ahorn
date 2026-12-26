@@ -412,6 +412,9 @@ func TestDevGate(t *testing.T) {
 		{"3", picked("/dev/pick", 3, "1")},
 		{"3", picked("/dev/guild", 3, "900")},
 		{"3", picked("/dev/loglevel", 3, "DEBUG")},
+		{"3", picked("/dev/status", 3, "invisible")},
+		{"3", clicked("/dev/activity")},
+		{"5", submitted("/dev/m/activity", "text", "hijacked")},
 		{"5", submitted("/dev/m/find", "username", "alice")},
 		{"5", submitted("/dev/m/maint", "message", "locked out")},
 	} {
@@ -422,6 +425,9 @@ func TestDevGate(t *testing.T) {
 	}
 	if _, on := b.ops.maintenanceMessage(); on {
 		t.Fatal("a non-developer turned maintenance on")
+	}
+	if p, _ := b.storedPresence(ctx); p != (presence{}) {
+		t.Fatalf("a non-developer set the presence: %+v", p)
 	}
 	if _, err := b.Store.GetLink(ctx, "1"); err != nil {
 		t.Fatal("a non-developer unlinked someone")

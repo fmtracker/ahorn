@@ -38,6 +38,7 @@ var devPages = []devPage{
 	{"db", "Database", "🐘", "PostgreSQL, pool, tables, cleanup"},
 	{"discord", "Discord", "🎮", "Shards, installs, servers, commands"},
 	{"femme", "FmTracker", "🎧", "The femme API"},
+	{"presence", "Presence", "🟢", "The bot's status and activity"},
 	{"runtime", "Runtime", "⚙️", "Memory, GC, log level, shutdown"},
 	{"logins", "Sign-ins", "🔑", "Pending /login sign-ins"},
 	{"maint", "Maintenance", "🚧", "Turn everyone else away for a while"},
@@ -64,7 +65,6 @@ func (b *Bot) registerDev(r *handler.Mux) {
 	r.Group(func(r handler.Router) {
 		r.Use(b.devGate)
 		r.SlashCommand("/dev", b.onDev)
-		r.SlashCommand("/bot-profile", b.onBotProfile)
 		r.ButtonComponent("/dev/p/{page}/{arg}", b.onDevPage)
 		r.ButtonComponent("/dev/ask/{action}/{arg}", b.onDevAsk)
 		r.ButtonComponent("/dev/do/{action}/{arg}", b.onDevDo)
@@ -75,6 +75,9 @@ func (b *Bot) registerDev(r *handler.Mux) {
 		r.SelectMenuComponent("/dev/pick", b.onDevPick)
 		r.SelectMenuComponent("/dev/guild", b.onDevGuild)
 		r.SelectMenuComponent("/dev/loglevel", b.onDevLogLevel)
+		r.SelectMenuComponent("/dev/status", b.onDevStatus)
+		r.ButtonComponent("/dev/activity", b.onDevActivity)
+		r.Modal("/dev/m/activity", b.onDevActivitySubmit)
 		r.Modal("/dev/m/find", b.onDevFindSubmit)
 		r.Modal("/dev/m/maint", b.onDevMaintenanceSubmit)
 	})
@@ -515,6 +518,10 @@ func (b *Bot) devAct(ctx context.Context, c *disgobot.Client, action, arg string
 		b.mu.Unlock()
 		return "logins", "-", devOK("Cancelled %s.", plural(n, "sign-in"))
 
+	// Presence.
+	case "clear-activity":
+		return "presence", "-", b.changePresence(ctx, c, func(p *presence) { p.Activity, p.Text = "", "" })
+
 	// Maintenance.
 	case "maint-off":
 		b.ops.setMaintenance("")
@@ -566,6 +573,8 @@ func (b *Bot) devView(ctx context.Context, c *disgobot.Client, key, arg string, 
 		return b.devDiscord(ctx, c, f)
 	case "femme":
 		return b.devFemme(ctx, f)
+	case "presence":
+		return b.devPresence(ctx, f)
 	case "runtime":
 		return b.devRuntime(f)
 	case "logins":
