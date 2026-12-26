@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -41,9 +42,16 @@ func topKindOf(name string) kind {
 
 // asker is who asks and where: what a view needs from an interaction.
 type asker struct {
-	user  snowflake.ID
-	guild *snowflake.ID
-	rest  rest.Rest
+	user   snowflake.ID
+	guild  *snowflake.ID
+	rest   rest.Rest
+	canvas bool // answer with an image card
+}
+
+// withCanvas is a with its canvas option set from the command.
+func (a asker) withCanvas(on bool) asker {
+	a.canvas = on
+	return a
 }
 
 func askerOf(user discord.User, guild *snowflake.ID, rst rest.Rest) asker {
@@ -56,7 +64,7 @@ func (b *Bot) onWhoKnows(global bool) handler.SlashCommandHandler {
 			return err
 		}
 		k := kindOf(*d.SubCommandName)
-		v, ok := b.whoKnows(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest), k, d.String("name"), global)
+		v, ok := b.whoKnows(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest).withCanvas(d.Bool("canvas")), k, d.String("name"), global)
 		if !ok {
 			return failPublic(e, v)
 		}
@@ -75,6 +83,7 @@ func (b *Bot) onWhoKnowsButton(_ discord.ButtonInteractionData, e *handler.Compo
 
 // catalogInfo is femme's view of an item, over all its users.
 type catalogInfo struct {
+	ID               int64  // as femme answered: an artist joined into another has a new one
 	Name             string // the artist's name, or the album's or track's title
 	Plays, Listeners int
 	Genres           []fmtracker.GenreVotes
@@ -92,21 +101,27 @@ func (b *Bot) catalog(ctx context.Context, it item) (catalogInfo, error) {
 		case kindArtist:
 			a, err := b.API.Artist(ctx, it.ID)
 			if err != nil {
+				b.retireIfGone(ctx, it, err)
 				return catalogInfo{}, err
 			}
-			return catalogInfo{Name: a.Name, Plays: a.Plays, Listeners: a.Listeners, Genres: a.Genres, Country: a.Country, Artist: a.Named}, nil
+			if a.ID != 0 && a.ID != it.ID { // joined into another artist; see joins.go
+				b.retire(ctx, kindArtist, it.ID, a.ID, a.Name)
+			}
+			return catalogInfo{ID: cmp.Or(a.ID, it.ID), Name: a.Name, Plays: a.Plays, Listeners: a.Listeners, Genres: a.Genres, Country: a.Country, Artist: a.Named}, nil
 		case kindAlbum:
 			a, err := b.API.Album(ctx, it.ID)
 			if err != nil {
+				b.retireIfGone(ctx, it, err)
 				return catalogInfo{}, err
 			}
-			return catalogInfo{Name: a.Title, Plays: a.Plays, Listeners: a.Listeners, Genres: a.Genres, Year: a.ReleaseYear, Artist: a.Artist}, nil
+			return catalogInfo{ID: cmp.Or(a.ID, it.ID), Name: a.Title, Plays: a.Plays, Listeners: a.Listeners, Genres: a.Genres, Year: a.ReleaseYear, Artist: a.Artist}, nil
 		default:
 			t, err := b.API.Track(ctx, it.ID)
 			if err != nil {
+				b.retireIfGone(ctx, it, err)
 				return catalogInfo{}, err
 			}
-			return catalogInfo{Name: t.Title, Plays: t.Plays, Listeners: t.Listeners, Genres: t.Genres, Year: t.ReleaseYear, Duration: t.Duration.Duration, Artist: t.Artist}, nil
+			return catalogInfo{ID: cmp.Or(t.ID, it.ID), Name: t.Title, Plays: t.Plays, Listeners: t.Listeners, Genres: t.Genres, Year: t.ReleaseYear, Duration: t.Duration.Duration, Artist: t.Artist}, nil
 		}
 	})
 }
@@ -237,8 +252,17 @@ func (b *Bot) whoKnows(ctx context.Context, a asker, k kind, query string, globa
 			w.ViewerRank = b.rank(ctx, it, w.ViewerPlays, guildID)
 		}
 	}
-	if art := artwork.wait(); art.err == nil {
+	art := artwork.wait()
+	if moved(ctx, it, art) {
+		// femme joined it into another artist meanwhile, and the index was just put right: ask
+		// again under the id it has now.
+		return b.whoKnows(followJoin(ctx), a, k, idPrefix+strconv.FormatInt(art.info.ID, 10), global)
+	}
+	if art.err == nil {
 		w.Catalog, w.Cover = &art.info, art.cover
+	}
+	if a.canvas {
+		return b.board(whoKnowsBoard(w), coverAccent(w.Cover), whoKnowsButtons(w)), true
 	}
 	return renderWhoKnows(w), true
 }
@@ -294,6 +318,19 @@ func renderWhoKnows(w whoKnowsView) view {
 			discord.NewTextDisplay(fmt.Sprintf("-# All of FmTracker, on ahorn or not: %s · %s", plural(c.Listeners, "listener"), plural(c.Plays, "play"))))
 	}
 
+	parts = append(parts, whoKnowsButtons(w))
+
+	accent := colorBrand
+	v := card(accent, parts...)
+	if w.Cover != nil {
+		v = card(w.Cover.Color, parts...)
+		v.Files = []*discord.File{w.Cover.file()}
+	}
+	return v
+}
+
+// whoKnowsButtons switch between the server and everyone, and open the overview.
+func whoKnowsButtons(w whoKnowsView) discord.ActionRowComponent {
 	id := strconv.FormatInt(w.Item.ID, 10)
 	var buttons []discord.InteractiveComponent
 	switch {
@@ -303,15 +340,7 @@ func renderWhoKnows(w whoKnowsView) view {
 		buttons = append(buttons, discord.NewSecondaryButton("Globally", "/wk/g/"+w.Item.Kind.String()+"/"+id).WithEmoji(discord.ComponentEmoji{Name: "🌍"}))
 	}
 	buttons = append(buttons, discord.NewSecondaryButton("Overview", "/ov/"+w.Item.Kind.String()+"/"+id).WithEmoji(discord.ComponentEmoji{Name: kindIcon[w.Item.Kind]}))
-	parts = append(parts, actionRow(buttons...))
-
-	accent := colorBrand
-	v := card(accent, parts...)
-	if w.Cover != nil {
-		v = card(w.Cover.Color, parts...)
-		v.Files = []*discord.File{w.Cover.file()}
-	}
-	return v
+	return actionRow(buttons...)
 }
 
 func actionRow(buttons ...discord.InteractiveComponent) discord.ActionRowComponent {
@@ -344,4 +373,18 @@ func (b *Bot) fetchArt(ctx context.Context, it item) *art {
 func (a *art) wait() *art {
 	<-a.done
 	return a
+}
+
+// moved reports whether femme answered for it under another id, an artist joined into another,
+// and the view should be asked for again under that id. A view follows one join at most, so ids
+// that pointed at each other could not loop.
+func moved(ctx context.Context, it item, a *art) bool {
+	return a.err == nil && it.Kind == kindArtist && a.info.ID != 0 && a.info.ID != it.ID && ctx.Value(followedJoin{}) == nil
+}
+
+type followedJoin struct{}
+
+// followJoin marks ctx as having followed a join.
+func followJoin(ctx context.Context) context.Context {
+	return context.WithValue(ctx, followedJoin{}, true)
 }

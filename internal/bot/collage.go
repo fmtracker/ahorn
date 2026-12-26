@@ -119,7 +119,8 @@ func (b *Bot) collage(ctx context.Context, viewer, target snowflake.ID, link sto
 	if len(albums) > 0 {
 		// The same albums give the same image, so it is kept as long as the list is.
 		c.Image, err = cached(b, ver.key("collage", p.Key, size), ttl, func() ([]byte, error) {
-			return chart.Collage(b.collageTiles(ctx, albums), size)
+			tiles := b.collageTiles(ctx, albums)
+			return b.render(func() ([]byte, error) { return chart.Collage(tiles, size) })
 		})
 		if err != nil {
 			b.Log.Warn("render chart", "err", err)

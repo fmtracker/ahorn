@@ -29,7 +29,9 @@ type fakeCatalog struct {
 	mu      sync.Mutex
 	users   map[string]*fakeUser // by token
 	revoked map[string]bool
-	calls   map[string]int // requests by path, with the bucket or kind they asked for
+	joined  map[int64]int64 // artist id → the artist femme joined it into
+	gone    map[int64]bool  // album and track ids merged away
+	calls   map[string]int  // requests by path, with the bucket or kind they asked for
 }
 
 func (f *fakeCatalog) count(path string) int {
@@ -148,10 +150,18 @@ func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		write(map[string]any{"items": list[offset:min(offset+limit, len(list))]})
 	case len(parts) == 3 && parts[1] == "artists":
 		id, _ := strconv.ParseInt(parts[2], 10, 64)
+		if into, ok := f.joined[id]; ok { // as femme: the old id answers with the artist it is now
+			id = into
+		}
 		write(fmtracker.Artist{Named: fmtracker.Named{ID: id, Name: fmt.Sprintf("Artist %d", id)}, Plays: 9000, Listeners: 300, Country: "fr",
 			Genres: []fmtracker.GenreVotes{{Named: fmtracker.Named{Name: "metalcore"}, Votes: 5}, {Named: fmtracker.Named{Name: "djent"}, Votes: 9}}})
 	case len(parts) == 3 && (parts[1] == "albums" || parts[1] == "tracks"):
 		id, _ := strconv.ParseInt(parts[2], 10, 64)
+		if f.gone[id] {
+			w.WriteHeader(404)
+			_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"no such item"}}`))
+			return
+		}
 		write(fmtracker.Track{Titled: fmtracker.Titled{ID: id, Title: fmt.Sprintf("Item %d", id)}, Artist: fmtracker.Named{ID: 7, Name: "Architects"}, Plays: 900, Listeners: 30, ReleaseYear: 2022})
 	case len(parts) >= 3 && parts[1] == "art":
 		w.Header().Set("Content-Type", "image/svg+xml")

@@ -44,7 +44,7 @@ func TestCollage(t *testing.T) {
 		t.Errorf("cover not drawn: %d %d", r>>8, g>>8)
 	}
 	faces := collageFaces()
-	if s := fit(faces.title, tiles[0].Title, fixed.I(TileSize-28)); len(s) >= len(tiles[0].Title) || s[len(s)-len("…"):] != "…" {
+	if s := Fit(faces.title, tiles[0].Title, fixed.I(TileSize-28)); len(s) >= len(tiles[0].Title) || s[len(s)-len("…"):] != "…" {
 		t.Errorf("fit = %q", s)
 	}
 }

@@ -290,3 +290,32 @@ SELECT item_id, name, discord_user_id, display_name, plays, place FROM (
 ) ranked
 WHERE place <= 2
 ORDER BY item_id, place;
+
+-- Items femme joined into others: an artist under several names becomes one (its old id answers
+-- with the new one), and an album or track of the same title under both goes. Callers run these
+-- in one transaction, in this order: links, items, plays, the order index writers lock them in.
+
+-- name: QueueRebuildForItem :execrows
+-- Every link counting the item becomes due for a full rebuild, locked in ID order.
+UPDATE links SET indexed_at = 1, retry_at = 0
+WHERE discord_user_id IN (
+    SELECT l.discord_user_id FROM links l
+    JOIN plays p ON p.discord_user_id = l.discord_user_id AND p.kind = sqlc.arg(kind) AND p.item_id = sqlc.arg(item_id)
+    WHERE l.indexed_at > 1
+    ORDER BY l.discord_user_id
+    FOR UPDATE OF l);
+
+-- name: LockItems :many
+SELECT id FROM items WHERE kind = sqlc.arg(kind) AND id = ANY(sqlc.arg(ids)::bigint[]) ORDER BY id FOR UPDATE;
+
+-- name: MovePlays :exec
+-- Adds each user's count of one item to their count of another.
+INSERT INTO plays (discord_user_id, kind, item_id, plays)
+SELECT p.discord_user_id, p.kind, sqlc.arg(into_id)::bigint, p.plays FROM plays p WHERE p.kind = sqlc.arg(kind) AND p.item_id = sqlc.arg(item_id)
+ON CONFLICT (discord_user_id, kind, item_id) DO UPDATE SET plays = plays.plays + excluded.plays;
+
+-- name: DeleteItemPlays :exec
+DELETE FROM plays WHERE kind = $1 AND item_id = $2;
+
+-- name: DeleteItem :exec
+DELETE FROM items WHERE kind = $1 AND id = $2;

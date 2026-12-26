@@ -64,5 +64,5 @@ func renderUpdated(counts []store.CountIndexedRow, took time.Duration) view {
 	return notice(colorOK, "Plays updated",
 		fmt.Sprintf("Indexed **%s** artists, **%s** albums and **%s** tracks. Who Knows and overviews use them now.",
 			num(n[kindArtist]), num(n[kindAlbum]), num(n[kindTrack])),
-		fmt.Sprintf("Took %.1fs. ahorn also notices synced or imported plays by itself within 15 minutes.", took.Seconds()))
+		fmt.Sprintf("Took %.1fs. ahorn notices synced, imported and deleted plays by itself within 15 minutes; corrections at the next daily rebuild.", took.Seconds()))
 }

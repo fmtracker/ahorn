@@ -38,7 +38,7 @@ func (b *Bot) onServer(d discord.SlashCommandInteractionData, e *handler.Command
 	if err := e.DeferCreateMessage(false); err != nil {
 		return err
 	}
-	v, ok := b.serverTop(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest), kindOf(*d.SubCommandName), 1)
+	v, ok := b.serverTop(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest).withCanvas(d.Bool("canvas")), kindOf(*d.SubCommandName), 1)
 	if !ok {
 		return failPublic(e, v)
 	}
@@ -59,17 +59,19 @@ func ownedPage(e *handler.ComponentEvent, again string) (page int, ok bool, err 
 	return page, true, nil
 }
 
-// onServerPage flips a server chart: /srv/{owner}/{kind}/{page}.
-func (b *Bot) onServerPage(_ discord.ButtonInteractionData, e *handler.ComponentEvent) error {
-	page, ok, err := ownedPage(e, "/server")
-	if !ok || e.GuildID() == nil {
-		return err
+// onServerPage flips a server chart: /srv/{owner}/{kind}/{page}, or /srvc/… for an image one.
+func (b *Bot) onServerPage(canvas bool) handler.ButtonComponentHandler {
+	return func(_ discord.ButtonInteractionData, e *handler.ComponentEvent) error {
+		page, ok, err := ownedPage(e, "/server")
+		if !ok || e.GuildID() == nil {
+			return err
+		}
+		if err := e.DeferUpdateMessage(); err != nil {
+			return err
+		}
+		v, _ := b.serverTop(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest).withCanvas(canvas), kindOf(e.Vars["kind"]), page)
+		return edit(e, v)
 	}
-	if err := e.DeferUpdateMessage(); err != nil {
-		return err
-	}
-	v, _ := b.serverTop(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest), kindOf(e.Vars["kind"]), page)
-	return edit(e, v)
 }
 
 // onServerWhoKnows opens Who Knows privately for an entry of a server chart: /srvwk/{kind}.
@@ -86,6 +88,7 @@ func (b *Bot) onServerWhoKnows(data discord.SelectMenuInteractionData, e *handle
 }
 
 type serverChart struct {
+	Canvas  bool
 	Owner   snowflake.ID
 	Scope   string
 	Kind    kind
@@ -113,13 +116,16 @@ func (b *Bot) serverTop(ctx context.Context, a asker, k kind, page int) (view, b
 	if err != nil {
 		return b.indexFailure(err), false
 	}
-	c := serverChart{Owner: a.user, Scope: b.guildName(ctx, a.rest, *a.guild), Kind: k, Page: page, Members: got.members, Rows: got.rows}
+	c := serverChart{Canvas: a.canvas, Owner: a.user, Scope: b.guildName(ctx, a.rest, *a.guild), Kind: k, Page: page, Members: got.members, Rows: got.rows}
 	if len(c.Rows) > serverPageSize {
 		c.Rows, c.More = c.Rows[:serverPageSize], true
 	}
 	if len(c.Rows) > 0 {
 		r := c.Rows[0]
 		c.Cover = b.topCover(ctx, k, fmtracker.TopItem{ID: r.ID, Name: r.Name, Artist: r.Artist})
+	}
+	if c.Canvas {
+		return b.board(serverBoard(c), coverAccent(c.Cover), serverControls(c)...), true
 	}
 	return renderServerChart(c), true
 }
@@ -131,18 +137,13 @@ func renderServerChart(c serverChart) view {
 	parts = append(parts, discord.NewSmallSeparator())
 
 	var lines []string
-	var options []discord.StringSelectMenuOption
 	for i, r := range c.Rows {
 		n := (c.Page-1)*serverPageSize + i + 1
 		name := "**" + md(r.Name, 60) + "**"
-		label := r.Name
 		if r.Artist != "" {
 			name += " — " + md(r.Artist, 40)
-			label += " — " + r.Artist
 		}
 		lines = append(lines, fmt.Sprintf("%s %s · %s · %s", rankMark(n), name, plural(r.Plays, "play"), plural(r.Listeners, "listener")))
-		options = append(options, discord.NewStringSelectMenuOption(clip(label, 100), strconv.FormatInt(r.ID, 10)).
-			WithDescription(clip(fmt.Sprintf("#%d · %s plays here", n, num(r.Plays)), 100)))
 	}
 	switch {
 	case len(lines) > 0:
@@ -152,11 +153,8 @@ func renderServerChart(c serverChart) view {
 		lines = append(lines, "Nobody here has plays ahorn knows of yet. Members show up once they use ahorn in this server.")
 	}
 	parts = append(parts, discord.NewTextDisplay(strings.Join(lines, "\n")), discord.NewSmallSeparator())
-	if len(options) > 0 {
-		parts = append(parts, discord.NewActionRow(discord.NewStringSelectMenu("/srvwk/"+c.Kind.String(), "Who knows…", options...)))
-	}
-	parts = append(parts, pager(fmt.Sprintf("/srv/%s/%s", c.Owner, c.Kind), c.Page, c.More),
-		discord.NewTextDisplay("-# Members who have used ahorn here, private profiles left out. Refreshed every few minutes."))
+	parts = append(parts, serverControls(c)...)
+	parts = append(parts, discord.NewTextDisplay("-# Members who have used ahorn here, private profiles left out. Refreshed every few minutes."))
 
 	v := card(colorBrand, parts...)
 	if c.Cover != nil {
@@ -164,6 +162,29 @@ func renderServerChart(c serverChart) view {
 		v.Files = []*discord.File{c.Cover.file()}
 	}
 	return v
+}
+
+// serverControls are a server chart's Who Knows menu and page buttons; an image chart pages on
+// as images.
+func serverControls(c serverChart) []discord.ContainerSubComponent {
+	var out []discord.ContainerSubComponent
+	var options []discord.StringSelectMenuOption
+	for i, r := range c.Rows {
+		label := r.Name
+		if r.Artist != "" {
+			label += " — " + r.Artist
+		}
+		options = append(options, discord.NewStringSelectMenuOption(clip(label, 100), strconv.FormatInt(r.ID, 10)).
+			WithDescription(clip(fmt.Sprintf("#%d · %s plays here", (c.Page-1)*serverPageSize+i+1, num(r.Plays)), 100)))
+	}
+	if len(options) > 0 {
+		out = append(out, discord.NewActionRow(discord.NewStringSelectMenu("/srvwk/"+c.Kind.String(), "Who knows…", options...)))
+	}
+	route := "/srv"
+	if c.Canvas {
+		route = "/srvc"
+	}
+	return append(out, pager(fmt.Sprintf("%s/%s/%s", route, c.Owner, c.Kind), c.Page, c.More))
 }
 
 // pager is Previous and Next for a list whose pages are base/1, base/2 and so on.
@@ -257,31 +278,36 @@ func (b *Bot) onCrowns(d discord.SlashCommandInteractionData, e *handler.Command
 	if err := e.DeferCreateMessage(false); err != nil {
 		return err
 	}
-	v, ok := b.crownsPage(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest), target.ID, target.EffectiveName(), 1)
+	v, ok := b.crownsPage(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest).withCanvas(d.Bool("canvas")), target.ID, target.EffectiveName(), 1)
 	if !ok {
 		return failPublic(e, v)
 	}
 	return edit(e, v)
 }
 
-// onCrownsPage flips a member's crowns: /crowns/{owner}/{target}/{page}.
-func (b *Bot) onCrownsPage(_ discord.ButtonInteractionData, e *handler.ComponentEvent) error {
-	page, ok, err := ownedPage(e, "/crowns")
-	if !ok || e.GuildID() == nil {
-		return err
+// onCrownsPage flips a member's crowns: /crowns/{owner}/{target}/{page}, or /crownsc/… for an
+// image.
+func (b *Bot) onCrownsPage(canvas bool) handler.ButtonComponentHandler {
+	return func(_ discord.ButtonInteractionData, e *handler.ComponentEvent) error {
+		page, ok, err := ownedPage(e, "/crowns")
+		if !ok || e.GuildID() == nil {
+			return err
+		}
+		target, err := snowflake.Parse(e.Vars["target"])
+		if err != nil {
+			return err
+		}
+		if err := e.DeferUpdateMessage(); err != nil {
+			return err
+		}
+		v, _ := b.crownsPage(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest).withCanvas(canvas), target, "", page)
+		return edit(e, v)
 	}
-	target, err := snowflake.Parse(e.Vars["target"])
-	if err != nil {
-		return err
-	}
-	if err := e.DeferUpdateMessage(); err != nil {
-		return err
-	}
-	v, _ := b.crownsPage(e.Ctx, askerOf(e.User(), e.GuildID(), e.Client().Rest), target, "", page)
-	return edit(e, v)
 }
 
 type crownsView struct {
+	Canvas        bool
+	Cover         *cover // the top crown's artist, for the image
 	Owner, Target snowflake.ID
 	Name, Scope   string
 	Private       bool
@@ -295,7 +321,7 @@ func (b *Bot) crownsPage(ctx context.Context, a asker, target snowflake.ID, name
 	if err != nil {
 		return b.indexFailure(err), false
 	}
-	c := crownsView{Owner: a.user, Target: target, Name: name, Scope: b.guildName(ctx, a.rest, *a.guild), Crowns: board.byUser[target.String()], Page: page, Holders: board.holders}
+	c := crownsView{Canvas: a.canvas, Owner: a.user, Target: target, Name: name, Scope: b.guildName(ctx, a.rest, *a.guild), Crowns: board.byUser[target.String()], Page: page, Holders: board.holders}
 	for _, h := range board.holders {
 		if h.UserID == target.String() && c.Name == "" {
 			c.Name = h.Name
@@ -307,7 +333,39 @@ func (b *Bot) crownsPage(ctx context.Context, a asker, target snowflake.ID, name
 			c.Name = l.FmUsername
 		}
 	}
+	if c.Canvas {
+		if len(c.Crowns) > 0 {
+			top := c.Crowns[0]
+			c.Cover = b.cover(ctx, fmtracker.Named{ID: top.ArtistID, Name: top.Artist}, nil)
+		}
+		var controls []discord.ContainerSubComponent
+		if p := crownsPager(c); p != nil {
+			controls = append(controls, *p)
+		}
+		accent := crownGold
+		if c.Cover != nil {
+			accent = c.Cover.Color
+		}
+		return b.board(crownsBoard(c), accent, controls...), true
+	}
 	return renderCrowns(c), true
+}
+
+const crownGold = 0xf5c542
+
+// crownsPager is the page buttons of a member's crowns, nil when they fit on one page.
+func crownsPager(c crownsView) *discord.ActionRowComponent {
+	pages := max(1, (len(c.Crowns)+crownsPerPage-1)/crownsPerPage)
+	if pages == 1 {
+		return nil
+	}
+	route := "/crowns"
+	if c.Canvas {
+		route = "/crownsc"
+	}
+	page := min(c.Page, pages)
+	p := pager(fmt.Sprintf("%s/%s/%s", route, c.Owner, c.Target), page, page < pages)
+	return &p
 }
 
 func renderCrowns(c crownsView) view {
@@ -349,9 +407,9 @@ func renderCrowns(c crownsView) view {
 		}
 		parts = append(parts, discord.NewSmallSeparator(), discord.NewTextDisplay("**Most crowns here**\n"+strings.Join(top, "\n")))
 	}
-	if pages > 1 {
-		parts = append(parts, pager(fmt.Sprintf("/crowns/%s/%s", c.Owner, c.Target), page, page < pages))
+	if p := crownsPager(c); p != nil {
+		parts = append(parts, *p)
 	}
 	parts = append(parts, discord.NewTextDisplay("-# Members who have used ahorn here, private profiles left out. Refreshed every few minutes."))
-	return card(0xf5c542, parts...)
+	return card(crownGold, parts...)
 }

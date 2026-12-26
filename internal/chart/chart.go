@@ -1,24 +1,28 @@
 // Package chart draws the activity image of /profile: plays per week and a heatmap of plays per
-// day. It uses only the Go fonts and an anti-aliased rasterizer, and draws at twice its layout
+// day, in Manrope with an anti-aliased rasterizer, drawn at twice its layout
 // size so it stays sharp on high-density screens.
 package chart
 
 import (
 	"bytes"
-	_ "embed"
+
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"math"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
 	"golang.org/x/image/vector"
+
+	"github.com/elisiei/ahorn/internal/fonts"
 )
 
 // Activity is what the image shows. Times are UTC days.
@@ -55,37 +59,17 @@ var (
 	textMain   = color.RGBA{0xec, 0xed, 0xf2, 0xff}
 	textDim    = color.RGBA{0x8f, 0x95, 0xa3, 0xff}
 
-	medium, semibold, bold *opentype.Font
+	// Manrope (see the fonts package): medium for labels, semibold for small capitals, bold for
+	// titles and figures.
+	medium, semibold, bold = fonts.Medium, fonts.SemiBold, fonts.Bold
 )
-
-// Manrope, under the SIL Open Font License (fonts/OFL.txt), in the three weights the image uses:
-// medium for labels, semibold for small capitals, bold for titles and figures.
-var (
-	//go:embed fonts/Manrope-Medium.ttf
-	mediumTTF []byte
-	//go:embed fonts/Manrope-SemiBold.ttf
-	semiboldTTF []byte
-	//go:embed fonts/Manrope-Bold.ttf
-	boldTTF []byte
-)
-
-func init() {
-	for _, f := range []struct {
-		dst **opentype.Font
-		ttf []byte
-	}{{&medium, mediumTTF}, {&semibold, semiboldTTF}, {&bold, boldTTF}} {
-		font, err := opentype.Parse(f.ttf)
-		if err != nil {
-			panic(err)
-		}
-		*f.dst = font
-	}
-}
 
 // canvas draws in layout units.
 type canvas struct {
 	img   *image.RGBA
 	faces map[string]font.Face
+	z     vector.Rasterizer // reused from shape to shape, with its buffers
+	cov   []uint16          // the same, for coverage
 }
 
 func (c *canvas) face(f *opentype.Font, size float64) font.Face {
@@ -109,15 +93,29 @@ func (c *canvas) rect(x, y, w, h, r float64, src image.Image) { c.shape(x, y, w,
 func (c *canvas) bar(x, y, w, h, r float64, src image.Image) { c.shape(x, y, w, h, r, 0, src) }
 
 func (c *canvas) shape(x, y, w, h, rTop, rBottom float64, src image.Image) {
-	if w <= 0 || h <= 0 {
+	r, ok := c.path(x, y, w, h, rTop, rBottom)
+	if !ok {
 		return
+	}
+	if g, ok := src.(gradient); ok {
+		c.over(r, g)
+		return
+	}
+	c.z.Draw(c.img, r, src, r.Min)
+}
+
+// path lays the outline of shape on c.z and returns the pixels it spans.
+func (c *canvas) path(x, y, w, h, rTop, rBottom float64) (image.Rectangle, bool) {
+	if w <= 0 || h <= 0 {
+		return image.Rectangle{}, false
 	}
 	rTop = math.Min(rTop, math.Min(w/2, h))
 	rBottom = math.Min(rBottom, math.Min(w/2, h-rTop))
 	// A rasterizer just large enough for the shape, placed at its pixel bounds.
 	x0, y0 := int(math.Floor(x*scale)), int(math.Floor(y*scale))
 	x1, y1 := int(math.Ceil((x+w)*scale)), int(math.Ceil((y+h)*scale))
-	z := vector.NewRasterizer(x1-x0, y1-y0)
+	z := &c.z
+	z.Reset(x1-x0, y1-y0)
 	px := func(v float64) float32 { return float32(v*scale) - float32(x0) }
 	py := func(v float64) float32 { return float32(v*scale) - float32(y0) }
 	const k = 0.5523 // quarter circles as cubic Béziers
@@ -132,7 +130,85 @@ func (c *canvas) shape(x, y, w, h, rTop, rBottom float64, src image.Image) {
 	z.LineTo(px(x), py(y+rTop))
 	z.CubeTo(px(x), py(y+rTop-t), px(x+rTop-t), py(y), px(x+rTop), py(y))
 	z.ClosePath()
-	z.Draw(c.img, image.Rect(x0, y0, x1, y1), src, image.Point{x0, y0})
+	return image.Rect(x0, y0, x1, y1), true
+}
+
+// coverage takes down how much c.z covers each pixel of r, 0 to 0xffff: drawn opaque over
+// transparency, a pixel comes out with its coverage as its alpha.
+func (c *canvas) coverage(r image.Rectangle) []uint16 {
+	cov := &coverage{w: r.Dx(), a: slices.Grow(c.cov[:0], r.Dx()*r.Dy())[:r.Dx()*r.Dy()]}
+	c.z.Draw(cov, cov.Bounds(), image.Opaque, image.Point{})
+	c.cov = cov.a
+	return cov.a
+}
+
+type coverage struct {
+	w int
+	a []uint16
+}
+
+func (c *coverage) ColorModel() color.Model { return color.Alpha16Model }
+func (c *coverage) Bounds() image.Rectangle { return image.Rect(0, 0, c.w, len(c.a)/c.w) }
+func (c *coverage) At(_, _ int) color.Color { return color.Transparent }
+func (c *coverage) Set(x, y int, col color.Color) {
+	_, _, _, a := col.RGBA()
+	c.a[y*c.w+x] = uint16(a)
+}
+
+// over blends g into r through c.z's shape. A rasterizer draws anything but a single colour
+// through interfaces, pixel by pixel; this does it with the same arithmetic directly, a row of
+// the gradient's single colour at a time, so the result is the same to the bit.
+func (c *canvas) over(r image.Rectangle, g gradient) {
+	cov := c.coverage(r)
+	vis := r.Intersect(c.img.Bounds())
+	for y := vis.Min.Y; y < vis.Max.Y; y++ {
+		sr, sg, sb, sa := g.At(0, y).RGBA()
+		row := cov[(y-r.Min.Y)*r.Dx():]
+		pix := c.img.Pix[c.img.PixOffset(vis.Min.X, y):][:4*vis.Dx()]
+		for i := 0; i < len(pix); i += 4 {
+			ma := uint32(row[vis.Min.X-r.Min.X+i/4])
+			a := 0xffff - sa*ma/0xffff
+			p := pix[i : i+4 : i+4]
+			p[0] = uint8((uint32(p[0])*0x101*a + sr*ma) / 0xffff >> 8)
+			p[1] = uint8((uint32(p[1])*0x101*a + sg*ma) / 0xffff >> 8)
+			p[2] = uint8((uint32(p[2])*0x101*a + sb*ma) / 0xffff >> 8)
+			p[3] = uint8((uint32(p[3])*0x101*a + sa*ma) / 0xffff >> 8)
+		}
+	}
+}
+
+// frameEdge is where the image's rounded background falls short of covering a pixel fully, and
+// by how much, 0 to 0xffff; it is the same for every image.
+var frameEdge = sync.OnceValue(func() []edgePixel {
+	var c canvas
+	r, _ := c.path(0, 0, width, height, 16, 16)
+	var edge []edgePixel
+	for i, a := range c.coverage(r) {
+		if a != 0xffff {
+			edge = append(edge, edgePixel{int32(i), a})
+		}
+	}
+	return edge
+})
+
+type edgePixel struct {
+	i int32 // y × the image's width + x
+	a uint16
+}
+
+// background fills the blank image with the background colour, its corners rounded, as c.rect
+// would: opaque inside, and at its edge, the colour by its coverage.
+func (c *canvas) background() {
+	draw.Draw(c.img, c.img.Bounds(), image.NewUniform(background), image.Point{}, draw.Src)
+	sr, sg, sb, sa := background.RGBA()
+	for _, e := range frameEdge() {
+		ma := uint32(e.a)
+		p := c.img.Pix[4*e.i:][:4]
+		p[0] = uint8(sr * ma / 0xffff >> 8)
+		p[1] = uint8(sg * ma / 0xffff >> 8)
+		p[2] = uint8(sb * ma / 0xffff >> 8)
+		p[3] = uint8(sa * ma / 0xffff >> 8)
+	}
 }
 
 type align int
@@ -170,7 +246,7 @@ func (c *canvas) caps(f *opentype.Font, size, tracking, x, y float64, col color.
 // Render draws the image as PNG.
 func Render(a Activity) ([]byte, error) {
 	c := &canvas{img: image.NewRGBA(image.Rect(0, 0, width*scale, height*scale)), faces: map[string]font.Face{}}
-	c.rect(0, 0, width, height, 16, image.NewUniform(background))
+	c.background()
 	accent := Vivid(a.Accent)
 
 	drawWeeks(c, a, accent)

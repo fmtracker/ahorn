@@ -92,6 +92,9 @@ func (b *Bot) overview(ctx context.Context, a asker, k kind, query string) (view
 		o.Tracks, o.Albums, o.Mine = b.artistTops(ctx, viewer, it.Name, o.Plays > 0)
 	}
 	art := artwork.wait()
+	if moved(ctx, it, art) { // joined into another artist: see joins.go
+		return b.overview(followJoin(ctx), a, k, idPrefix+strconv.FormatInt(art.info.ID, 10))
+	}
 	if art.err != nil {
 		if errors.Is(art.err, fmtracker.ErrNotFound) {
 			return notice(colorMuted, "Nothing found", "FmTracker does not know that "+k.String()+".", ""), false

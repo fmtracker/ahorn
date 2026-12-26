@@ -92,7 +92,8 @@ func (b *Bot) byID(ctx context.Context, k kind, id int64) (item, error) {
 	if err != nil {
 		return item{}, catalogErr(err, &resolveError{"Nothing found", "FmTracker does not know that " + k.String() + "."})
 	}
-	it := item{Kind: k, ID: id, Name: info.Name, ArtistR: info.Artist}
+	// Under the id femme answered with: an old id of a joined artist finds the artist it is now.
+	it := item{Kind: k, ID: info.ID, Name: info.Name, ArtistR: info.Artist}
 	if k != kindArtist {
 		it.Artist = info.Artist.Name
 	}

@@ -44,7 +44,7 @@ func (b *Bot) onTaste(d discord.SlashCommandInteractionData, e *handler.CommandE
 	if err := e.DeferCreateMessage(false); err != nil {
 		return err
 	}
-	v, ok := b.taste(e.Ctx, e.User().ID, mine, theirs, periodOf(d.String("period")))
+	v, ok := b.taste(e.Ctx, e.User().ID, mine, theirs, periodOf(d.String("period")), d.Bool("canvas"))
 	if !ok {
 		return failPublic(e, v)
 	}
@@ -69,7 +69,7 @@ func (b *Bot) onNeighbourTaste(data discord.SelectMenuInteractionData, e *handle
 	if err := e.DeferCreateMessage(true); err != nil {
 		return err
 	}
-	v, _ := b.taste(e.Ctx, e.User().ID, mine, *theirs, periodOf("all"))
+	v, _ := b.taste(e.Ctx, e.User().ID, mine, *theirs, periodOf("all"), false)
 	return edit(e, v)
 }
 
@@ -92,7 +92,7 @@ type tasteView struct {
 	Cover         *cover
 }
 
-func (b *Bot) taste(ctx context.Context, viewer snowflake.ID, mine, theirs store.Link, p period) (view, bool) {
+func (b *Bot) taste(ctx context.Context, viewer snowflake.ID, mine, theirs store.Link, p period, asImage bool) (view, bool) {
 	type side struct {
 		rd      reader
 		link    store.Link
@@ -145,6 +145,9 @@ func (b *Bot) taste(ctx context.Context, viewer snowflake.ID, mine, theirs store
 	t.GenresCounted = min(len(sides[0].genres), len(sides[1].genres))
 	if len(t.Shared) > 0 {
 		t.Cover = b.cover(ctx, fmtracker.Named{ID: t.Shared[0].ID, Name: t.Shared[0].Name}, nil)
+	}
+	if asImage {
+		return b.board(tasteBoard(t), coverAccent(t.Cover)), true
 	}
 	return renderTaste(t), true
 }

@@ -162,6 +162,34 @@ func (q *Queries) DeleteGuildUser(ctx context.Context, arg DeleteGuildUserParams
 	return err
 }
 
+const deleteItem = `-- name: DeleteItem :exec
+DELETE FROM items WHERE kind = $1 AND id = $2
+`
+
+type DeleteItemParams struct {
+	Kind int16
+	ID   int64
+}
+
+func (q *Queries) DeleteItem(ctx context.Context, arg DeleteItemParams) error {
+	_, err := q.db.Exec(ctx, deleteItem, arg.Kind, arg.ID)
+	return err
+}
+
+const deleteItemPlays = `-- name: DeleteItemPlays :exec
+DELETE FROM plays WHERE kind = $1 AND item_id = $2
+`
+
+type DeleteItemPlaysParams struct {
+	Kind   int16
+	ItemID int64
+}
+
+func (q *Queries) DeleteItemPlays(ctx context.Context, arg DeleteItemPlaysParams) error {
+	_, err := q.db.Exec(ctx, deleteItemPlays, arg.Kind, arg.ItemID)
+	return err
+}
+
 const deleteLink = `-- name: DeleteLink :exec
 DELETE FROM links WHERE discord_user_id = $1
 `
@@ -730,6 +758,53 @@ func (q *Queries) ListenerStats(ctx context.Context, arg ListenerStatsParams) (L
 	return i, err
 }
 
+const lockItems = `-- name: LockItems :many
+SELECT id FROM items WHERE kind = $1 AND id = ANY($2::bigint[]) ORDER BY id FOR UPDATE
+`
+
+type LockItemsParams struct {
+	Kind int16
+	Ids  []int64
+}
+
+func (q *Queries) LockItems(ctx context.Context, arg LockItemsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, lockItems, arg.Kind, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const movePlays = `-- name: MovePlays :exec
+INSERT INTO plays (discord_user_id, kind, item_id, plays)
+SELECT p.discord_user_id, p.kind, $1::bigint, p.plays FROM plays p WHERE p.kind = $2 AND p.item_id = $3
+ON CONFLICT (discord_user_id, kind, item_id) DO UPDATE SET plays = plays.plays + excluded.plays
+`
+
+type MovePlaysParams struct {
+	IntoID int64
+	Kind   int16
+	ItemID int64
+}
+
+// Adds each user's count of one item to their count of another.
+func (q *Queries) MovePlays(ctx context.Context, arg MovePlaysParams) error {
+	_, err := q.db.Exec(ctx, movePlays, arg.IntoID, arg.Kind, arg.ItemID)
+	return err
+}
+
 const pruneGuildUsers = `-- name: PruneGuildUsers :execrows
 DELETE FROM guild_users g WHERE NOT EXISTS (SELECT 1 FROM links l WHERE l.discord_user_id = g.discord_user_id)
 `
@@ -777,6 +852,34 @@ UPDATE links SET indexed_at = 1, retry_at = 0 WHERE indexed_at > 0
 
 func (q *Queries) QueueRebuildAll(ctx context.Context) (int64, error) {
 	result, err := q.db.Exec(ctx, queueRebuildAll)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const queueRebuildForItem = `-- name: QueueRebuildForItem :execrows
+
+UPDATE links SET indexed_at = 1, retry_at = 0
+WHERE discord_user_id IN (
+    SELECT l.discord_user_id FROM links l
+    JOIN plays p ON p.discord_user_id = l.discord_user_id AND p.kind = $1 AND p.item_id = $2
+    WHERE l.indexed_at > 1
+    ORDER BY l.discord_user_id
+    FOR UPDATE OF l)
+`
+
+type QueueRebuildForItemParams struct {
+	Kind   int16
+	ItemID int64
+}
+
+// Items femme joined into others: an artist under several names becomes one (its old id answers
+// with the new one), and an album or track of the same title under both goes. Callers run these
+// in one transaction, in this order: links, items, plays, the order index writers lock them in.
+// Every link counting the item becomes due for a full rebuild, locked in ID order.
+func (q *Queries) QueueRebuildForItem(ctx context.Context, arg QueueRebuildForItemParams) (int64, error) {
+	result, err := q.db.Exec(ctx, queueRebuildForItem, arg.Kind, arg.ItemID)
 	if err != nil {
 		return 0, err
 	}

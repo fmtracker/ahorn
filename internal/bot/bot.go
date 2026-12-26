@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"sync"
 	"time"
 
@@ -38,7 +39,8 @@ type Bot struct {
 	IndexerOn     bool                  // this process runs RunIndexer
 
 	ops      *ops
-	clientID string // femme app, also its API key
+	renders  chan struct{} // image renders running; see render
+	clientID string        // femme app, also its API key
 	ctx      context.Context
 	wg       sync.WaitGroup
 	art      *cache.Cache[string, *cover]
@@ -66,6 +68,7 @@ func New(ctx context.Context, api *fmtracker.Client, clientID string, st *store.
 		Log:        log,
 		ctx:        ctx,
 		ops:        newOps(),
+		renders:    make(chan struct{}, max(2, runtime.GOMAXPROCS(0))),
 		clientID:   clientID,
 		art:        cache.New[string, *cover](artCacheSize),
 		reads:      cache.New[string, any](readCacheSize),
@@ -108,11 +111,15 @@ func userOption(description string) []discord.ApplicationCommandOption {
 
 func ptr[T any](v T) *T { return &v }
 
+// canvasOption is the switch of the social views between text and an image card.
+var canvasOption = discord.ApplicationCommandOptionBool{Name: "canvas", Description: "Show it as an image card"}
+
 func serverSubcommands() []discord.ApplicationCommandOption {
 	var subs []discord.ApplicationCommandOption
 	for _, k := range []kind{kindArtist, kindAlbum, kindTrack} {
 		subs = append(subs, discord.ApplicationCommandOptionSubCommand{
 			Name: k.plural(), Description: fmt.Sprintf("The %s this server's members play the most", k.plural()),
+			Options: []discord.ApplicationCommandOption{canvasOption},
 		})
 	}
 	return subs
@@ -131,7 +138,7 @@ func itemSubcommands(describe func(kind) string) []discord.ApplicationCommandOpt
 	var subs []discord.ApplicationCommandOption
 	for _, k := range []kind{kindArtist, kindAlbum, kindTrack} {
 		subs = append(subs, discord.ApplicationCommandOptionSubCommand{
-			Name: k.String(), Description: describe(k), Options: []discord.ApplicationCommandOption{nameOption(k)},
+			Name: k.String(), Description: describe(k), Options: []discord.ApplicationCommandOption{nameOption(k), canvasOption},
 		})
 	}
 	return subs
@@ -232,7 +239,7 @@ func Commands(dev bool) []discord.ApplicationCommandCreate {
 		},
 		discord.SlashCommandCreate{
 			Name:             "update",
-			Description:      "Re-read all your plays now, such as after syncing or importing history",
+			Description:      "Re-read all your plays now, such as after correcting, importing or syncing history",
 			IntegrationTypes: installable,
 			Contexts:         everywhere,
 		},
@@ -253,6 +260,7 @@ func Commands(dev bool) []discord.ApplicationCommandCreate {
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionUser{Name: "user", Description: "Who to compare with", Required: true},
 				discord.ApplicationCommandOptionString{Name: "period", Description: "Time span of the top artists (defaults to all time)", Choices: periodChoices()},
+				canvasOption,
 			},
 			IntegrationTypes: installable,
 			Contexts:         everywhere,
@@ -267,7 +275,7 @@ func Commands(dev bool) []discord.ApplicationCommandCreate {
 		discord.SlashCommandCreate{
 			Name:             "crowns",
 			Description:      "Artists someone plays more than anyone else in this server",
-			Options:          userOption("Whose crowns (defaults to you)"),
+			Options:          append(userOption("Whose crowns (defaults to you)"), canvasOption),
 			IntegrationTypes: installable,
 			Contexts:         inServers,
 		},
@@ -312,6 +320,7 @@ func Commands(dev bool) []discord.ApplicationCommandCreate {
 		discord.SlashCommandCreate{
 			Name:             "neighbours",
 			Description:      "FmTracker users whose taste is closest to yours",
+			Options:          []discord.ApplicationCommandOption{canvasOption},
 			IntegrationTypes: installable,
 			Contexts:         everywhere,
 		},
@@ -359,10 +368,12 @@ func (b *Bot) Register(r *handler.Mux) {
 	r.SlashCommand("/taste", b.onTaste)
 	r.SelectMenuComponent("/nbtaste", b.onNeighbourTaste)
 	r.SlashCommand("/server", b.onServer)
-	r.ButtonComponent("/srv/{owner}/{kind}/{page}", b.onServerPage)
+	r.ButtonComponent("/srv/{owner}/{kind}/{page}", b.onServerPage(false))
+	r.ButtonComponent("/srvc/{owner}/{kind}/{page}", b.onServerPage(true))
 	r.SelectMenuComponent("/srvwk/{kind}", b.onServerWhoKnows)
 	r.SlashCommand("/crowns", b.onCrowns)
-	r.ButtonComponent("/crowns/{owner}/{target}/{page}", b.onCrownsPage)
+	r.ButtonComponent("/crowns/{owner}/{target}/{page}", b.onCrownsPage(false))
+	r.ButtonComponent("/crownsc/{owner}/{target}/{page}", b.onCrownsPage(true))
 	r.SlashCommand("/plays", b.onPlays)
 	r.SlashCommand("/pace", b.onPace)
 	r.SlashCommand("/year", b.onYear)

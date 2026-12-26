@@ -85,10 +85,10 @@ per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is
 ## Commands
 
 - `/fm [user] [canvas]` the current track, or the last one, with cover art and its play count;
-  `canvas: true` shows it as an image card (Poppins and Noto Sans, embedded with their OFL).
+  `canvas: true` shows it as an image card.
 - `/recent [user]` plays in pages of 10.
-- `/whoknows artist|album|track [name]` who in the server plays it most, with your rank.
-- `/globalwhoknows artist|album|track [name]` the same over everyone linked to ahorn.
+- `/whoknows artist|album|track [name] [canvas]` who in the server plays it most, with your rank.
+- `/globalwhoknows artist|album|track [name] [canvas]` the same over everyone linked to ahorn.
 - `/artist`, `/album`, `/track [name]` an overview: genres, year, length, your plays and server
   rank, server and FmTracker listeners, the server's top 3, and for artists their top tracks
   and albums.
@@ -98,22 +98,22 @@ per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is
 - `/top artists|albums|tracks|genres|countries|years [period] [user]` paged, with a period menu.
 - `/chart [size] [period] [user]` a 3×3 to 5×5 grid of the most played album covers (the last
   7 days unless asked), with a period menu.
-- `/taste user [period]` your top artists next to theirs, the ones you share, femme's taste
+- `/taste user [period] [canvas]` your top artists next to theirs, the ones you share, femme's taste
   score and the genres you share or don't.
-- `/server artists|albums|tracks` what the server's members play the most, from the index, with
+- `/server artists|albums|tracks [canvas]` what the server's members play the most, from the index, with
   a menu opening Who Knows for any entry.
-- `/crowns [user]` artists someone plays more than anyone else in the server (30 plays at
+- `/crowns [user] [canvas]` artists someone plays more than anyone else in the server (30 plays at
   least), who comes next, and the members with the most crowns.
 - `/plays artist|album|track [name] [user]` a play count, its share of all plays and its ranks.
 - `/pace [goal] [user]` when the next milestone (or `goal`) comes at the last 30 days' pace.
 - `/year [year] [user]` a year in review: totals and the change on the year before, top
   artists, albums, tracks and genres, the busiest month and the best streak.
 - `/recommend [kind]` femme's suggestions of artists or tracks you haven't played.
-- `/neighbours` the FmTracker users with the closest taste; those on ahorn can be compared
+- `/neighbours [canvas]` the FmTracker users with the closest taste; those on ahorn can be compared
   with `/taste` from its menu. Their Discord accounts are never shown.
 - `/login` links an account through femme's OAuth device flow (scope `read:private`).
 - `/logout` revokes the token and unlinks.
-- `/update` re-reads all your plays now, such as after syncing or importing history.
+- `/update` re-reads all your plays now, such as after correcting, importing or syncing history.
 - `/bot-stats` health of ahorn, Discord, femme, the database, the index and caches, privately.
   developers also see the host, database and femme addresses and error details.
 - `/dev [user]` the control panel, only registered when `AHORN_DEV_IDS` lists Discord user IDs
@@ -138,8 +138,17 @@ them. History only shows plays newer than the last one counted, so each update a
 femme's play total with the index's: plays synced or imported with past dates, or deleted ones,
 trigger a full rebuild right away. Each update also checks femme's privacy setting, so a profile
 made private leaves other people's lists within minutes. A link whose index work keeps failing
-backs off (a minute, doubling, up to 6 hours) instead of holding up the queue. `/update`
-rebuilds on demand. "In this server" means members ahorn has seen use a command there (it runs without the
+backs off (a minute, doubling, up to 6 hours) instead of holding up the queue.
+
+Two femme changes leave totals alone, so updates cannot see them:
+- **corrections** a user makes to their history show at their next daily rebuild, or at once
+  with `/update`.
+- **joined artists:** when femme joins an artist known under several names into one, its old id
+  answers with the new one. The first time ahorn asks about the old id (Who Knows, an overview,
+  `/plays`, autocomplete), it moves the counts to the new artist, forgets the old name and
+  rebuilds everyone who had it, which also fixes the albums and tracks femme merged.
+
+`/update` rebuilds on demand. "In this server" means members ahorn has seen use a command there (it runs without the
 privileged members intent); members unseen for a week are checked with Discord and forgotten
 once they've left.
 
@@ -155,8 +164,13 @@ recent plays are always live. Each process has its own cache.
 Server charts and crowns sum every member's counts, so they are kept for 5 minutes per server;
 `/chart` images are kept as long as the list they show.
 
-Charts use [Manrope](https://github.com/googlefonts/manrope) (SIL Open Font License,
-`internal/chart/fonts/OFL.txt`).
+The social commands (`/whoknows`, `/globalwhoknows`, `/server`, `/crowns`, `/taste`,
+`/neighbours`) take `canvas: true` for an image card of the same figures, with the same buttons
+and menus under it; their pages stay images. Images are drawn a few at a time, as many as there
+are CPUs, so a burst of them cannot slow every other command.
+
+Every image is set in [Manrope](https://github.com/googlefonts/manrope) (SIL Open Font License,
+`internal/fonts/OFL.txt`).
 
 ## Scaling
 

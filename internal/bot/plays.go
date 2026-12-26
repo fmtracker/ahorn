@@ -91,7 +91,11 @@ func (b *Bot) plays(ctx context.Context, a asker, link store.Link, self bool, k 
 			p.ServerRank = b.rank(ctx, it, p.Plays, a.guild.String())
 		}
 	}
-	if art := artwork.wait(); art.err == nil {
+	art := artwork.wait()
+	if moved(ctx, it, art) { // joined into another artist: see joins.go
+		return b.plays(followJoin(ctx), a, link, self, k, idPrefix+strconv.FormatInt(art.info.ID, 10))
+	}
+	if art.err == nil {
 		p.Catalog, p.Cover = &art.info, art.cover
 	}
 	return renderPlays(p), true

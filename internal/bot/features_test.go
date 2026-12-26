@@ -81,7 +81,7 @@ func linkOf(t *testing.T, b *Bot, id string) store.Link {
 
 func TestTaste(t *testing.T) {
 	b, _ := featureBot(t)
-	v, ok := b.taste(context.Background(), 1, linkOf(t, b, "1"), linkOf(t, b, "2"), periodOf("all"))
+	v, ok := b.taste(context.Background(), 1, linkOf(t, b, "1"), linkOf(t, b, "2"), periodOf("all"), false)
 	if !ok {
 		t.Fatal(rendered(t, v.update()))
 	}
@@ -244,7 +244,7 @@ func TestRecommendAndNeighbours(t *testing.T) {
 	none, _ := b.recommend(ctx, linkOf(t, b, "2"), fmtracker.RecommendTracks)
 	contains(t, "not enough", none, "Not enough to go on yet")
 
-	n, ok := b.neighbours(ctx, linkOf(t, b, "1"))
+	n, ok := b.neighbours(ctx, linkOf(t, b, "1"), false)
 	if !ok {
 		t.Fatal(rendered(t, n.update()))
 	}

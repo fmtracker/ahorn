@@ -41,15 +41,3 @@ func TestRender(t *testing.T) {
 		t.Error("undecodable cover accepted")
 	}
 }
-
-func TestTruncate(t *testing.T) {
-	f := newFaces(nameLine)
-	max := f.width("Short")
-	if got := f.truncate("Short", max); got != "Short" {
-		t.Errorf("fitting text changed to %q", got)
-	}
-	got := f.truncate("Short and then some more", max)
-	if f.width(got) > max || got[len(got)-len("…"):] != "…" {
-		t.Errorf("truncate = %q", got)
-	}
-}

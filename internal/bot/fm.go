@@ -58,7 +58,7 @@ func (b *Bot) onFM(d discord.SlashCommandInteractionData, e *handler.CommandEven
 		if np.Album != nil {
 			in.Album = np.Album.Title
 		}
-		if png, err := fmcard.Render(in); err == nil {
+		if png, err := b.render(func() ([]byte, error) { return fmcard.Render(in) }); err == nil {
 			np.Canvas = png
 		} else {
 			b.Log.Warn("fm card render failed", "err", err)

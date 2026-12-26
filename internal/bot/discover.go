@@ -137,7 +137,7 @@ func renderRecommend(r recommendView) view {
 
 // Neighbours.
 
-func (b *Bot) onNeighbours(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
+func (b *Bot) onNeighbours(d discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 	link, ok, err := b.ownLink(e)
 	if !ok {
 		return err
@@ -145,7 +145,7 @@ func (b *Bot) onNeighbours(_ discord.SlashCommandInteractionData, e *handler.Com
 	if err := e.DeferCreateMessage(false); err != nil {
 		return err
 	}
-	v, ok := b.neighbours(e.Ctx, link)
+	v, ok := b.neighbours(e.Ctx, link, d.Bool("canvas"))
 	if !ok {
 		return failPublic(e, v)
 	}
@@ -157,7 +157,7 @@ type neighbour struct {
 	OnAhorn bool // linked to ahorn with a public profile, so /taste works with them
 }
 
-func (b *Bot) neighbours(ctx context.Context, link store.Link) (view, bool) {
+func (b *Bot) neighbours(ctx context.Context, link store.Link, asImage bool) (view, bool) {
 	rd := b.selfReader(link)
 	profile, err := rd.api.Profile(ctx, link.FmUsername)
 	if err != nil {
@@ -172,6 +172,13 @@ func (b *Bot) neighbours(ctx context.Context, link store.Link) (view, bool) {
 	var out []neighbour
 	for _, n := range list[:min(discoverShown, len(list))] {
 		out = append(out, neighbour{Neighbour: n, OnAhorn: b.publicLink(ctx, n.Username) != nil})
+	}
+	if asImage {
+		var controls []discord.ContainerSubComponent
+		if m := neighbourMenu(out); m != nil {
+			controls = append(controls, *m)
+		}
+		return b.board(neighboursBoard(link.FmUsername, out), colorBrand, controls...), true
 	}
 	return renderNeighbours(link.FmUsername, out), true
 }
@@ -195,13 +202,10 @@ func renderNeighbours(user string, list []neighbour) view {
 	parts := []discord.ContainerSubComponent{discord.NewTextDisplay(fmt.Sprintf("-# 🧭 Neighbours · %s\n## Closest taste on FmTracker\n-# over the last year", md(user, 40)))}
 	parts = append(parts, discord.NewSmallSeparator())
 	var lines []string
-	var options []discord.StringSelectMenuOption
 	for i, n := range list {
 		line := fmt.Sprintf("%s **%s** · %.0f%%", rankMark(i+1), md(n.Username, 32), n.SharedTaste)
 		if n.OnAhorn {
 			line += " · on ahorn"
-			options = append(options, discord.NewStringSelectMenuOption(clip(n.Username, 100), clip(n.Username, 100)).
-				WithDescription(fmt.Sprintf("%.0f%% taste in common", n.SharedTaste)))
 		}
 		var shared []string
 		for _, a := range n.SharedArtists[:min(3, len(n.SharedArtists))] {
@@ -216,10 +220,26 @@ func renderNeighbours(user string, list []neighbour) view {
 		lines = append(lines, "Nobody close yet. FmTracker matches listeners once both have played enough in the last year.")
 	}
 	parts = append(parts, discord.NewTextDisplay(strings.Join(lines, "\n")))
-	if len(options) > 0 {
-		parts = append(parts, discord.NewActionRow(discord.NewStringSelectMenu("/nbtaste", "Compare taste with…", options...)))
+	if m := neighbourMenu(list); m != nil {
+		parts = append(parts, *m)
 	}
 	return card(colorBrand, parts...)
+}
+
+// neighbourMenu compares taste with the neighbours on ahorn, nil when there are none.
+func neighbourMenu(list []neighbour) *discord.ActionRowComponent {
+	var options []discord.StringSelectMenuOption
+	for _, n := range list {
+		if n.OnAhorn {
+			options = append(options, discord.NewStringSelectMenuOption(clip(n.Username, 100), clip(n.Username, 100)).
+				WithDescription(fmt.Sprintf("%.0f%% taste in common", n.SharedTaste)))
+		}
+	}
+	if len(options) == 0 {
+		return nil
+	}
+	row := discord.NewActionRow(discord.NewStringSelectMenu("/nbtaste", "Compare taste with…", options...))
+	return &row
 }
 
 // selfReader reads a user's data with their own token.
