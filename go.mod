@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/disgoorg/disgo v0.21.0
+	github.com/disgoorg/omit v1.0.0
 	github.com/disgoorg/snowflake/v2 v2.0.3
 	github.com/fmtracker/libgo v0.1.0
 	github.com/jackc/pgx/v5 v5.13.0
@@ -14,7 +15,6 @@ require (
 require (
 	github.com/disgoorg/godave v0.3.0 // indirect
 	github.com/disgoorg/json/v2 v2.0.0 // indirect
-	github.com/disgoorg/omit v1.0.0 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect

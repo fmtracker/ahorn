@@ -4,6 +4,12 @@
 
 package store
 
+type BotSetting struct {
+	Key       string
+	Value     string
+	UpdatedAt int64
+}
+
 type GuildUser struct {
 	GuildID       string
 	DiscordUserID string

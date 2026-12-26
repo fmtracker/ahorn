@@ -124,17 +124,22 @@ func (b *Bot) guildName(ctx context.Context, rst rest.Rest, guildID snowflake.ID
 	return name
 }
 
-// Housekeep prunes remembered sightings and server names until ctx is done. main runs it in every
-// process, so memory stays bounded with the indexer off too.
+// Housekeep prunes remembered sightings and server names, and follows presence changes made by
+// other processes, until ctx is done. main runs it in every process, so memory stays bounded with
+// the indexer off too.
 func (b *Bot) Housekeep(ctx context.Context) {
-	t := time.NewTicker(seenEvery)
-	defer t.Stop()
+	prune := time.NewTicker(seenEvery)
+	defer prune.Stop()
+	follow := time.NewTicker(presenceSync)
+	defer follow.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-prune.C:
 			b.pruneSeen()
+		case <-follow.C:
+			b.syncPresence(ctx)
 		}
 	}
 }

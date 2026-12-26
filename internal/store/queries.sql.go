@@ -372,6 +372,19 @@ func (q *Queries) GetLink(ctx context.Context, discordUserID string) (Link, erro
 	return i, err
 }
 
+const getSetting = `-- name: GetSetting :one
+
+SELECT value FROM bot_settings WHERE key = $1
+`
+
+// Settings of the bot itself.
+func (q *Queries) GetSetting(ctx context.Context, key string) (string, error) {
+	row := q.db.QueryRow(ctx, getSetting, key)
+	var value string
+	err := row.Scan(&value)
+	return value, err
+}
+
 const guildCrowns = `-- name: GuildCrowns :many
 SELECT item_id, name, discord_user_id, display_name, fm_username, plays, place FROM (
     SELECT p.item_id, i.name, p.discord_user_id, g.display_name, l.fm_username, p.plays,
@@ -832,6 +845,22 @@ func (q *Queries) PruneItems(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const putSetting = `-- name: PutSetting :exec
+INSERT INTO bot_settings (key, value, updated_at) VALUES ($1, $2, $3)
+ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+`
+
+type PutSettingParams struct {
+	Key       string
+	Value     string
+	UpdatedAt int64
+}
+
+func (q *Queries) PutSetting(ctx context.Context, arg PutSettingParams) error {
+	_, err := q.db.Exec(ctx, putSetting, arg.Key, arg.Value, arg.UpdatedAt)
+	return err
 }
 
 const queueRebuild = `-- name: QueueRebuild :execrows

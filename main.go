@@ -222,6 +222,7 @@ func run(log *slog.Logger, level *slog.LevelVar) error {
 		disgobot.WithEventListeners(r),
 		disgobot.WithEventListenerFunc(func(e *events.Ready) {
 			log.Info("shard ready", "shard", e.ShardID(), "user", e.User.Username)
+			app.OnReady(e) // the presence /bot-profile set
 		}),
 	)
 	if err != nil {

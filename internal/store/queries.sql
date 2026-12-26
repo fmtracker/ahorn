@@ -319,3 +319,12 @@ DELETE FROM plays WHERE kind = $1 AND item_id = $2;
 
 -- name: DeleteItem :exec
 DELETE FROM items WHERE kind = $1 AND id = $2;
+
+-- Settings of the bot itself.
+
+-- name: GetSetting :one
+SELECT value FROM bot_settings WHERE key = $1;
+
+-- name: PutSetting :exec
+INSERT INTO bot_settings (key, value, updated_at) VALUES ($1, $2, $3)
+ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;

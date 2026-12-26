@@ -64,6 +64,7 @@ func (b *Bot) registerDev(r *handler.Mux) {
 	r.Group(func(r handler.Router) {
 		r.Use(b.devGate)
 		r.SlashCommand("/dev", b.onDev)
+		r.SlashCommand("/bot-profile", b.onBotProfile)
 		r.ButtonComponent("/dev/p/{page}/{arg}", b.onDevPage)
 		r.ButtonComponent("/dev/ask/{action}/{arg}", b.onDevAsk)
 		r.ButtonComponent("/dev/do/{action}/{arg}", b.onDevDo)
