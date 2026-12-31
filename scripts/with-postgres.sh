@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs a command against a throwaway PostgreSQL cluster that AHORN_TEST_DATABASE_URL points at:
-#   scripts/with-postgres.sh go test ./...
+#   scripts/with-postgres.sh mix test
 # Needs initdb and pg_ctl on PATH (the devenv shell has them, or nix-shell -p postgresql_17).
 set -euo pipefail
 

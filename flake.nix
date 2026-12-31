@@ -23,12 +23,12 @@
         {
           default = pkgs.mkShell {
             packages = with pkgs; [
-              go
+              beamPackages.elixir
+              beamPackages.erlang
               postgresql_17 # initdb for scripts/with-postgres.sh, psql
-              sqlc
-              gopls
-              gotools
             ];
+            # Names are Unicode; the Erlang VM reads files and prints as the locale says.
+            LANG = "C.UTF-8";
           };
         }
       );

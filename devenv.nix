@@ -1,5 +1,5 @@
 {pkgs, ...}: {
-  # Development database: `devenv up` starts it, the Go toolchain stays in the flake shell.
+  # Development database: `devenv up` starts it, the Elixir toolchain stays in the flake shell.
   # Port 5433 leaves 5432 to femme's own devenv database.
   services.postgres = {
     enable = true;
