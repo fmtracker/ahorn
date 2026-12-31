@@ -1,0 +1,21 @@
+## ahorn mostly waits for femme and Discord, so it trades speed it does not need for memory.
+
+## One scheduler of each kind: every scheduler keeps memory of its own.
++S 1:1
++SDcpu 1:1
++SDio 1
+
+## Tables for processes and ports are allocated whole at start; the default for a million takes 20 MB.
++P 32768
++Q 8192
+
+## Old data is dropped at every garbage collection.
+-env ERL_FULLSWEEP_AFTER 0
+
+## Memory goes back to the system once free: pictures and large heaps (over 32 KB) are mapped one by
+## one, the rest shares blocks of 256 KB, and freed ones are not kept for later. Without this, a few
+## small binaries hold on to what a burst of commands took.
++Musbct 32
++Mulmbcs 256
++Muacul 0
++MMmcs 0

@@ -196,6 +196,9 @@ is in a script the website's font lacks, such as Japanese, is shown as the usual
 
 - interactions run concurrently; no gateway intents and no caches. each one stops working after
   14 minutes, before its Discord token expires.
+- it is tuned for little memory over speed (`rel/vm.args.eex`): one CPU core and at most 64
+  connections per host. where bursts of hundreds of commands are common, `ERL_ZFLAGS="+S 4:4"`
+  gives it four cores.
 - the database pool holds 20 connections unless the URL sets `pool_max_conns`, so the indexer's
   workers cannot take every connection from commands.
 - shards are auto-scaled. to split them across processes set `DISCORD_SHARD_COUNT`

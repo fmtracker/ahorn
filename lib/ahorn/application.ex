@@ -46,8 +46,18 @@ defmodule Ahorn.Application do
   @doc "What commands run on, without Discord's gateway."
   def services do
     [
-      # Kept-alive connections per host, opened as needed: a burst of commands waits for none.
-      {Finch, name: Ahorn.Finch, pools: %{default: [size: 256, conn_max_idle_time: 50_000]}},
+      # Kept-alive connections per host, opened as needed and closed after a quiet minute. A TLS
+      # connection holds the last pictures it carried until it hibernates.
+      {Finch,
+       name: Ahorn.Finch,
+       pools: %{
+         default: [
+           size: 64,
+           conn_max_idle_time: 50_000,
+           pool_max_idle_time: 60_000,
+           conn_opts: [transport_opts: [hibernate_after: 500]]
+         ]
+       }},
       {Ahorn.Store, Ahorn.Config.get(:database_url)},
       {Ahorn.Cache, name: Ahorn.Reads.cache(), max: Ahorn.Reads.size()},
       {Ahorn.Cache, name: Ahorn.Art.cache(), max: Ahorn.Art.size()},
@@ -64,7 +74,10 @@ defmodule Ahorn.Application do
   defp web({ip, port}) do
     [
       {Bandit,
-       plug: Ahorn.Web, ip: ip, port: port, thousand_island_options: [read_timeout: 10_000, shutdown_timeout: 10_000]}
+       plug: Ahorn.Web,
+       ip: ip,
+       port: port,
+       thousand_island_options: [num_acceptors: 2, read_timeout: 10_000, shutdown_timeout: 10_000]}
     ]
   end
 

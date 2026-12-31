@@ -4,11 +4,11 @@ defmodule Ahorn.Art do
   """
   require Logger
   alias Ahorn.{Cache, Femme, UI}
-  alias Vix.Vips.{Image, Operation}
+  alias Vix.Vips.Image
 
   @cache :ahorn_covers
   # Covers are up to a few hundred KB each.
-  @size 256
+  @size 64
   @ttl :timer.hours(1)
   # femme also draws its placeholder when its sources do not answer.
   @missing_ttl :timer.minutes(5)
@@ -58,16 +58,23 @@ defmodule Ahorn.Art do
   saturation, so a colorful cover does not average out to grey.
   """
   def color_of(data) do
-    with {:ok, small} <- Operation.thumbnail_buffer(data, 64),
-         {:ok, rgb} <- Operation.colourspace(small, :VIPS_INTERPRETATION_sRGB),
-         {:ok, flat} <- if(Image.has_alpha?(rgb), do: Operation.flatten(rgb), else: {:ok, rgb}),
-         {:ok, bytes} <- Operation.cast(flat, :VIPS_FORMAT_UCHAR),
+    # Kept operations would keep their images.
+    Vix.Vips.cache_set_max(0)
+
+    with {:ok, small} <- vips("thumbnail_buffer", [data, 64]),
+         {:ok, rgb} <- vips("colourspace", [small, :VIPS_INTERPRETATION_sRGB]),
+         {:ok, flat} <- if(Image.has_alpha?(rgb), do: vips("flatten", [rgb]), else: {:ok, rgb}),
+         {:ok, bytes} <- vips("cast", [flat, :VIPS_FORMAT_UCHAR]),
          {:ok, pixels} <- Image.write_to_binary(bytes) do
       average(pixels, 0, 0, 0, 0)
     else
       _ -> UI.color(:brand)
     end
   end
+
+  # As Vix.Vips.Image calls libvips. Vix.Vips.Operation, with a function for each of its hundreds of
+  # operations, takes several MB once loaded.
+  defp vips(operation, args), do: Vix.Vips.Operation.Helper.operation_call(operation, args, [])
 
   defp average(<<r, g, b, rest::binary>>, red, green, blue, total) do
     # 255 + 8 × saturation, in whole numbers.

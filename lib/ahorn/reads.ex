@@ -11,7 +11,7 @@ defmodule Ahorn.Reads do
   alias Ahorn.{Cache, Femme, Interaction, Store}
 
   @cache :ahorn_reads
-  @size 20_000
+  @size 2_000
   # Totals over all users.
   @catalog :timer.minutes(5)
   # A user's all-time figures.

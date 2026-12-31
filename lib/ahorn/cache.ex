@@ -81,7 +81,7 @@ defmodule Ahorn.Cache do
   @impl true
   def init(opts) do
     table =
-      :ets.new(opts[:name], [:named_table, :public, read_concurrency: true, write_concurrency: :auto])
+      :ets.new(opts[:name], [:named_table, :public, :compressed])
 
     :ets.insert(table, {:"$stats", 0, 0})
     Process.send_after(self(), :sweep, @sweep_every)

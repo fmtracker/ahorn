@@ -41,7 +41,7 @@ defmodule Ahorn.Commands.Profile do
         fn -> first.("albums") end,
         fn -> first.("tracks") end,
         fn -> if viewer != target, do: shared_taste(reader, viewer, version, name) end,
-        fn -> unless link.is_private or profile["plays"] == 0, do: picture(version, name) end
+        fn -> unless link.is_private or profile["plays"] == 0, do: Website.profile(name) end
       ])
 
     render(Ahorn.Config.get(:site), %{
@@ -69,17 +69,6 @@ defmodule Ahorn.Commands.Profile do
     maybe(cached({version, :taste, viewer}, ttl(:all_time), fn -> Femme.similarity(reader.api, name) end))[
       "shared_taste"
     ]
-  end
-
-  defp picture(version, name) do
-    maybe(
-      cached({version, :picture}, ttl(:window), fn ->
-        case Website.profile(name) do
-          nil -> {:error, :no_picture}
-          picture -> {:ok, picture}
-        end
-      end)
-    )
   end
 
   def render(site, %{profile: profile} = p) do
