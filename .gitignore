@@ -5,3 +5,7 @@
 *.db-wal
 .devenv*
 devenv.local.nix
+
+/_build/
+/deps/
+erl_crash.dump

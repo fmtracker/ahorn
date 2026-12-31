@@ -1,6 +1,6 @@
 # ahorn
 
-discord bot for fmtracker. talks to femme through [libgo](https://github.com/fmtracker/libgo).
+discord bot for fmtracker. written in Elixir.
 
 ## Setup
 
@@ -27,19 +27,20 @@ database owner may create. For development, `devenv up` starts PostgreSQL 17 on
 
 ```sh
 devenv up -d          # or without -d, in its own terminal
-go run .
+mix deps.get
+mix run --no-halt
 ```
 
 If 5433 is taken, devenv quietly picks the next free port; `.env` still says 5433, so free
 the port or update the URLs.
 
-Tests use `AHORN_TEST_DATABASE_URL` and skip without it. Each test gets its own schema, so the
+Tests of the database use `AHORN_TEST_DATABASE_URL` and are left out without it. Each run gets its own schema, so the
 devenv `ahorn_test` database works, as does a throwaway cluster:
 
 ```sh
-go test ./...                                  # with AHORN_TEST_DATABASE_URL from .env
-scripts/with-postgres.sh go test ./...         # needs initdb on PATH
-sqlc generate                                  # after editing internal/store/queries.sql
+mix test                                       # with AHORN_TEST_DATABASE_URL from .env
+scripts/with-postgres.sh mix test              # needs initdb on PATH
+mix format
 ```
 
 ## Docker
@@ -85,31 +86,30 @@ per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is
 ## Commands
 
 - `/fm [user] [canvas]` the current track, or the last one, with cover art and its play count;
-  `canvas: true` shows it as an image card.
+  `canvas: true` shows it as the website's picture.
 - `/recent [user]` plays in pages of 10.
-- `/whoknows artist|album|track [name] [canvas]` who in the server plays it most, with your rank.
-- `/globalwhoknows artist|album|track [name] [canvas]` the same over everyone linked to ahorn.
+- `/whoknows artist|album|track [name]` who in the server plays it most, with your rank.
+- `/globalwhoknows artist|album|track [name]` the same over everyone linked to ahorn.
 - `/artist`, `/album`, `/track [name]` an overview: genres, year, length, your plays and server
   rank, server and FmTracker listeners, the server's top 3, and for artists their top tracks
   and albums.
 - `/profile [user]` totals, listening time, streaks, all-time favourites and shared taste with
-  you, with a chart image: plays per week over 12 weeks and a heatmap of plays per day over 26
-  weeks (in UTC; Discord does not tell bots a user's time zone), coloured after their top artist.
+  you, with the website's picture of a public profile.
 - `/top artists|albums|tracks|genres|countries|years [period] [user]` paged, with a period menu.
-- `/chart [size] [period] [user]` a 3×3 to 5×5 grid of the most played album covers (the last
+- `/chart [size] [period] [user]` the 9, 16 or 25 most played album covers (the last
   7 days unless asked), with a period menu.
-- `/taste user [period] [canvas]` your top artists next to theirs, the ones you share, femme's taste
+- `/taste user [period]` your top artists next to theirs, the ones you share, femme's taste
   score and the genres you share or don't.
-- `/server artists|albums|tracks [canvas]` what the server's members play the most, from the index, with
+- `/server artists|albums|tracks` what the server's members play the most, from the index, with
   a menu opening Who Knows for any entry.
-- `/crowns [user] [canvas]` artists someone plays more than anyone else in the server (30 plays at
+- `/crowns [user]` artists someone plays more than anyone else in the server (30 plays at
   least), who comes next, and the members with the most crowns.
 - `/plays artist|album|track [name] [user]` a play count, its share of all plays and its ranks.
 - `/pace [goal] [user]` when the next milestone (or `goal`) comes at the last 30 days' pace.
 - `/year [year] [user]` a year in review: totals and the change on the year before, top
   artists, albums, tracks and genres, the busiest month and the best streak.
 - `/recommend [kind]` femme's suggestions of artists or tracks you haven't played.
-- `/neighbours [canvas]` the FmTracker users with the closest taste; those on ahorn can be compared
+- `/neighbours` the FmTracker users with the closest taste; those on ahorn can be compared
   with `/taste` from its menu. Their Discord accounts are never shown.
 - `/login` links an account through femme's OAuth device flow (scope `read:private`).
 - `/logout` revokes the token and unlinks.
@@ -125,7 +125,7 @@ per visitor instead of per ahorn. Last.fm desktop sign-in (`/connect/lastfm`) is
   (`123,456`) and refused to anyone else. pages for users (inspect a link, rebuild, wipe or queue
   its index, forget its servers, unlink), the indexer (run, pause, rebuild everyone), caches,
   the database (analyze, prune), Discord (shards, installs, servers, re-sync commands), femme,
-  the bot's presence (status, and an activity set in a form), the runtime (GC, log level, shut
+  the bot's presence (status, and an activity set in a form), the runtime (memory, log level, shut
   down) and pending sign-ins, plus a maintenance mode that turns
   everyone else away with a message. risky actions ask first and every action is logged. caches,
   pause, maintenance and sign-ins are per process. the presence is kept in the database, sent
@@ -175,22 +175,22 @@ everyone else's. Concurrent commands asking the same thing share one request. No
 recent plays are always live. Each process has its own cache.
 
 Server charts and crowns sum every member's counts, so they are kept for 5 minutes per server;
-`/chart` images are kept as long as the list they show.
+for an hour ahorn remembers which albums the website has a cover of.
 
-The social commands (`/whoknows`, `/globalwhoknows`, `/server`, `/crowns`, `/taste`,
-`/neighbours`) take `canvas: true` for an image card of the same figures, with the same buttons
-and menus under it; their pages stay images. Images are drawn a few at a time, as many as there
-are CPUs, so a burst of them cannot slow every other command.
+## Pictures
 
-Every image is set in [Manrope](https://github.com/googlefonts/manrope). What Manrope lacks is
-filled in character by character: [Noto Sans](https://notofonts.github.io/) for the rest of
-Latin, Greek and Cyrillic (such as Kazakh, Tatar or Bashkir letters), and Noto Sans JP, SC and
-KR for Japanese, Chinese and Korean. Han characters take the shapes of their language: Hangul
-means Korean, kana Japanese, and characters only Simplified Chinese has mean Chinese. Pure Han
-that tells nothing, such as 米津玄師, follows the other names in the same row, tile or card, then
-the artist's country on `/fm` and Who Knows images, and is Japanese otherwise. All fonts are
-under the SIL Open Font License (`internal/fonts/*-OFL.txt`); the CJK fonts add about 36 MB to
-the binary.
+ahorn draws nothing itself: pictures come from the FmTracker website (`FMTRACKER_WEB_URL`), which
+has to be reachable from ahorn.
+
+- `/fm canvas: true` shows the website's now playing card, `/user/{name}/card.png`.
+- `/profile` shows the website's preview of the profile, `/user/{name}/preview.png`. the website
+  keeps it for up to a day, so its totals can trail those in the text.
+- `/chart` shows the website's album covers, `/art/albums/{id}`, which Discord loads by itself, so
+  the address has to be public. albums without a cover are named under the grid.
+
+the website reads femme without a session, so private profiles have no pictures. without one, or
+with the website down or unset, commands answer with their text alone. a card whose title or artist
+is in a script the website's font lacks, such as Japanese, is shown as the usual one.
 
 ## Scaling
 
