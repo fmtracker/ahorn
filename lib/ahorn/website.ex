@@ -7,7 +7,8 @@ defmodule Ahorn.Website do
   require Logger
   alias Ahorn.{Config, Reads, UI}
 
-  @timeout :timer.seconds(8)
+  # The website waits up to 10 seconds for a cover that femme has to find first.
+  @timeout :timer.seconds(15)
 
   # What the website's font has letters for (kirsch's src/lib/server/preview/svg.ts). It leaves out a
   # title or name with any other.
@@ -62,10 +63,19 @@ defmodule Ahorn.Website do
   defp request(method, url) do
     request = Finch.build(method, url, [{"user-agent", "ahorn (Discord bot)"}])
 
-    with {:error, reason} <- Finch.request(request, Ahorn.Finch, receive_timeout: @timeout, request_timeout: @timeout) do
-      Logger.warning("website picture unavailable url=#{url} err=#{Exception.message(reason)}")
-      {:error, reason}
-    end
+    with {:error, reason} <- Finch.request(request, Ahorn.Finch, receive_timeout: @timeout, request_timeout: @timeout),
+         do: unavailable(url, reason)
+  rescue
+    # Finch raises when every connection stays taken, as while the website stalls.
+    error in RuntimeError -> unavailable(url, error)
+  end
+
+  defp unavailable(url, reason) do
+    Logger.warning(
+      "website picture unavailable url=#{url} err=#{reason |> Exception.message() |> String.split("\n") |> hd()}"
+    )
+
+    {:error, reason}
   end
 
   defp content_type(%{headers: headers}),
