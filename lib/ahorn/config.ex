@@ -1,7 +1,7 @@
 defmodule Ahorn.Config do
   @moduledoc "Settings from the environment, read once at start and kept in persistent_term."
 
-  @default_website "https://fm.elisiei.cc"
+  @default_website "https://fmtracker.net"
 
   def get(key), do: :persistent_term.get({__MODULE__, key})
   def put(key, value), do: :persistent_term.put({__MODULE__, key}, value)
